@@ -18,6 +18,13 @@ jobs:
           7z x gsetup.exe -ogs -y
           if (-not (Test-Path gs\bin\gswin64c.exe)) { throw "Ghostscript files not found" }
         timeout-minutes: 10
+      - name: Test Ghostscript
+        shell: pwsh
+        run: |
+          .\gs\bin\gswin64c.exe --version
+          .\gs\bin\gswin64c.exe -dSAFER -dBATCH -dNOPAUSE -q -sDEVICE=tiffsep -r72 -o t.tif -c "0 1 1 0 setcmykcolor 0 0 100 100 rectfill showpage"
+          if ($LASTEXITCODE -ne 0) { throw "Ghostscript test render failed" }
+          Get-ChildItem t*.tif
       - run: pyinstaller --noconfirm --onefile --windowed --name PlateCheck --add-data "gs;gs" platecheck.py
       - uses: actions/upload-artifact@v4
         with: { name: PlateCheck-Windows, path: dist/PlateCheck.exe }
