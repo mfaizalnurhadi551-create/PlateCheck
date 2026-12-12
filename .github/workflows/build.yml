@@ -4,6 +4,7 @@ on: [push, workflow_dispatch]
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
@@ -12,10 +13,11 @@ jobs:
       - name: Get Ghostscript
         shell: pwsh
         run: |
-          Invoke-WebRequest https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/download/gs10071/gs10071w64.exe -OutFile gsetup.exe
-          Start-Process .\gsetup.exe -ArgumentList "/S" -Wait
-          New-Item -ItemType Directory gs
-          Copy-Item -Recurse "C:\Program Files\gs\gs10.07.1\bin","C:\Program Files\gs\gs10.07.1\lib" gs
+          curl.exe -fL --retry 3 --retry-delay 5 --connect-timeout 30 --max-time 300 -o gsetup.exe https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/download/gs10071/gs10071w64.exe
+          if ($LASTEXITCODE -ne 0) { throw "Ghostscript download failed" }
+          7z x gsetup.exe -ogs -y
+          if (-not (Test-Path gs\bin\gswin64c.exe)) { throw "Ghostscript files not found" }
+        timeout-minutes: 10
       - run: pyinstaller --noconfirm --onefile --windowed --name PlateCheck --add-data "gs;gs" platecheck.py
       - uses: actions/upload-artifact@v4
         with: { name: PlateCheck-Windows, path: dist/PlateCheck.exe }
