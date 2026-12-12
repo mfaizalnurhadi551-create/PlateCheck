@@ -1,0 +1,50 @@
+name: Build PlateCheck
+on: [push, workflow_dispatch]
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install pymupdf pillow numpy pyinstaller
+      - name: Get Ghostscript
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/download/gs10071/gs10071w64.exe -OutFile gsetup.exe
+          Start-Process .\gsetup.exe -ArgumentList "/S" -Wait
+          New-Item -ItemType Directory gs
+          Copy-Item -Recurse "C:\Program Files\gs\gs10.07.1\bin","C:\Program Files\gs\gs10.07.1\lib" gs
+      - run: pyinstaller --noconfirm --onefile --windowed --name PlateCheck --add-data "gs;gs" platecheck.py
+      - uses: actions/upload-artifact@v4
+        with: { name: PlateCheck-Windows, path: dist/PlateCheck.exe }
+
+  mac:
+    strategy:
+      matrix:
+        include:
+          - { os: macos-latest, chip: AppleSilicon }
+          - { os: macos-15-intel, chip: Intel }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install pymupdf pillow numpy pyinstaller
+      - name: Build Ghostscript
+        env: { MACOSX_DEPLOYMENT_TARGET: "11.0" }
+        run: |
+          curl -fLO https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/download/gs10071/ghostscript-10.07.1.tar.gz
+          tar xzf ghostscript-10.07.1.tar.gz
+          cd ghostscript-10.07.1
+          ./configure --without-x --disable-cups --disable-gtk --disable-fontconfig --without-libidn --without-libpaper --without-tesseract
+          make -j4
+      - run: pyinstaller --noconfirm --windowed --name PlateCheck --add-binary "ghostscript-10.07.1/bin/gs:gs" platecheck.py
+      - run: |
+          mkdir dmg
+          cp -R dist/PlateCheck.app dmg/
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname PlateCheck -srcfolder dmg -ov -format UDZO PlateCheck-${{ matrix.chip }}.dmg
+      - uses: actions/upload-artifact@v4
+        with: { name: "PlateCheck-Mac-${{ matrix.chip }}", path: "*.dmg" }
