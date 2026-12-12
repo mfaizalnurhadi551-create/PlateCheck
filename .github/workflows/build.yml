@@ -24,23 +24,26 @@ jobs:
     strategy:
       matrix:
         include:
-          - { os: macos-latest, chip: AppleSilicon }
-          - { os: macos-15-intel, chip: Intel }
+          - { os: macos-latest, chip: AppleSilicon, target: "11.0", gs: "10.07.1", tag: gs10071, plat: macosx_11_0_arm64 }
+          - { os: macos-15-intel, chip: Intel, target: "10.15", gs: "10.06.0", tag: gs10060, plat: macosx_10_15_x86_64 }
     runs-on: ${{ matrix.os }}
+    env: { MACOSX_DEPLOYMENT_TARGET: "${{ matrix.target }}" }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: pip install pymupdf pillow numpy pyinstaller
-      - name: Build Ghostscript
-        env: { MACOSX_DEPLOYMENT_TARGET: "11.0" }
+      - name: Install libraries that support the target macOS
         run: |
-          curl -fLO https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/download/gs10071/ghostscript-10.07.1.tar.gz
-          tar xzf ghostscript-10.07.1.tar.gz
-          cd ghostscript-10.07.1
+          pip download --only-binary=:all: --platform ${{ matrix.plat }} -d wheels pymupdf pillow numpy pyinstaller
+          pip install --no-index --find-links wheels pymupdf pillow numpy pyinstaller
+      - name: Build Ghostscript
+        run: |
+          curl -fLO https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/download/${{ matrix.tag }}/ghostscript-${{ matrix.gs }}.tar.gz
+          tar xzf ghostscript-${{ matrix.gs }}.tar.gz
+          cd ghostscript-${{ matrix.gs }}
           ./configure --without-x --disable-cups --disable-gtk --disable-fontconfig --without-libidn --without-libpaper --without-tesseract
           make -j4
-      - run: pyinstaller --noconfirm --windowed --name PlateCheck --add-binary "ghostscript-10.07.1/bin/gs:gs" platecheck.py
+      - run: pyinstaller --noconfirm --windowed --name PlateCheck --add-binary "ghostscript-${{ matrix.gs }}/bin/gs:gs" platecheck.py
       - run: |
           mkdir dmg
           cp -R dist/PlateCheck.app dmg/
