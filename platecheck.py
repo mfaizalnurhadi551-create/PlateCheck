@@ -61,7 +61,8 @@ def pgb_info(path):
     base = re.sub(r"^\d+\.\s+", "", re.sub(r"\s*\([^()]*\)\s*$", "", full)).strip() or full
     name = (re.search(r"/ColorName\s*\((.*?)\)", h) or [0, os.path.basename(path)])[1]
     rgb = re.search(r"/sRGBEquivalent\s*\[\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)", h)
-    info = dict(path=path, job=base, color=name, rgb=tuple(round(float(v)*255) for v in rgb.groups()) if rgb else None,
+    cm = re.search(r"/CMYKEquivalent\s*\[\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)", h)
+    info = dict(path=path, job=base, color=name, cmyk=tuple(float(v) for v in cm.groups()) if cm else None, rgb=tuple(round(float(v)*255) for v in rgb.groups()) if rgb else None,
                 bh=num("BandHeight"), bl=num("BytesInLine"), nb=num("MaxBand"), W=num("ImageWidth"), H=num("ImageHeight"),
                 res=num("XResolution") or 2400, nsep=num("NumSeparations"), jobno=num("JobNumber"), page=num("PageNumber"))
     info["key"] = (info["jobno"], info["page"], info["W"], info["H"], base)
@@ -122,40 +123,54 @@ class PGBFile:
         self.sizes = struct.unpack_from("<%dI" % n, t_, 0); self.offs = struct.unpack_from("<%dQ" % n, t_, 4*n)
     def lines(self, b): return min(self.i["bh"], self.i["H"] - b*self.i["bh"])
     def band(self, b):
-        """Band b as a (lines, BytesInLine) array of real raster bytes (1 = ink, leftmost pixel = lowest bit)."""
+        """Band b as a (lines, BytesInLine) array of raster bytes in pixel order: 1 = ink, leftmost pixel = highest bit.
+        (The RIP stores 64-bit words: inside every 8 bytes the byte order is reversed, so it is put right here.)"""
         ln, bl = self.lines(b), self.i["bl"]
         if self.sizes[b]:
             with open(self.i["path"], "rb") as f: f.seek(self.offs[b]); x = f.read(self.sizes[b])
         else: x = b""
         raw = np.frombuffer(pgb_unpack(x, ln*bl), np.uint8, ln*bl)
-        return np.bitwise_xor.accumulate(raw.reshape(ln, bl), axis=0)
+        a = np.bitwise_xor.accumulate(raw.reshape(ln, bl), axis=0)
+        return np.ascontiguousarray(a.reshape(ln, bl // 8, 8)[:, :, ::-1]).reshape(ln, bl)
 
 def pgb_cache_dir():
     d = os.path.join(os.path.dirname(CFG), ".platecheck_cache"); os.makedirs(d, exist_ok=True); return d
 
-def pgb_preview_job(path, s):
-    """Whole plate, area-averaged s x s and rotated to the artwork orientation: uint8, 255 = no ink. Cached on disk."""
-    st = os.stat(path); key = hashlib.sha1(f"{os.path.abspath(path)}|{st.st_size}|{st.st_mtime_ns}|{s}".encode()).hexdigest()
-    cf_ = os.path.join(pgb_cache_dir(), key + ".npz")
-    if os.path.exists(cf_):
-        try: return np.load(cf_)["a"]
-        except Exception: pass
-    f = PGBFile(pgb_info(path)); i = f.i; w, h = i["W"] // s, i["H"] // s
-    out = np.zeros((h, w), np.float32); carry = None; row = 0
+def pgb_prune_cache(limit_gb=12):
+    """Keep the overview cache below limit_gb by deleting the least recently used files."""
+    try:
+        d = pgb_cache_dir(); fs = sorted((os.stat(os.path.join(d, n)) .st_atime, os.path.join(d, n)) for n in os.listdir(d))
+        total = sum(os.path.getsize(p_) for _, p_ in fs)
+        for _, p_ in fs:
+            if total <= limit_gb * 2**30: break
+            total -= os.path.getsize(p_); os.remove(p_)
+    except Exception: pass
+
+def pgb_preview_job(path, scales):
+    """Whole plate area-averaged by each scale s (2400/s dpi). One decoding pass writes every scale to a memory-mapped .npy file
+    (uint8, 255 = no ink, NOT rotated; the app rotates the view). Returns {scale: file}. Existing files are reused."""
+    st = os.stat(path); base = hashlib.sha1(f"v2|{os.path.abspath(path)}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()
+    outs = {s_: os.path.join(pgb_cache_dir(), f"{base}_{s_}.npy") for s_ in scales}
+    todo = [s_ for s_ in scales if not os.path.exists(outs[s_])]
+    if not todo: return outs
+    f = PGBFile(pgb_info(path)); i = f.i; dims = {s_: (i["H"] // s_, i["W"] // s_) for s_ in todo}
+    mm = {s_: np.lib.format.open_memmap(outs[s_] + ".tmp", mode="w+", dtype=np.uint8, shape=dims[s_]) for s_ in todo}
+    carry = {s_: None for s_ in todo}; row = {s_: 0 for s_ in todo}
     for b in range(i["nb"]):
         ln = f.lines(b)
         if ln <= 0: break
-        a = f.band(b); cols = np.empty((ln, w), np.uint16)
+        a = f.band(b); cols = {s_: np.empty((ln, dims[s_][1]), np.uint16) for s_ in todo}
         for r in range(0, ln, 256):   # in chunks: unpacking a whole band at once would need 250 MB
-            bits = np.unpackbits(a[r:r+256], axis=1, bitorder="little")[:, :w*s]
-            cols[r:r+256] = bits.reshape(len(bits), w, s).sum(2, dtype=np.uint16)
-        if carry is not None: cols = np.concatenate([carry, cols])
-        m = len(cols) // s
-        out[row:row+m] = cols[:m*s].reshape(m, s, w).sum(1) / (s*s); row += m; carry = cols[m*s:]
-    data = np.ascontiguousarray(np.rot90(np.uint8(np.round(255 - out*255))))
-    try: np.savez_compressed(cf_, a=data)
-    except Exception: pass
-    return data
+            bits = np.unpackbits(a[r:r+256], axis=1)
+            for s_ in todo:
+                w = dims[s_][1]; cols[s_][r:r+256] = bits[:, :w*s_].reshape(len(bits), w, s_).sum(2, dtype=np.uint16)
+        for s_ in todo:
+            c = cols[s_] if carry[s_] is None else np.concatenate([carry[s_], cols[s_]]); m = len(c) // s_
+            if m: mm[s_][row[s_]:row[s_]+m] = np.uint8(np.round(255 - c[:m*s_].reshape(m, s_, -1).sum(1, dtype=np.uint32) * (255.0 / (s_*s_))))
+            row[s_] += m; carry[s_] = c[m*s_:]
+    for s_ in todo:
+        mm[s_].flush(); del mm[s_]; os.replace(outs[s_] + ".tmp", outs[s_])
+    return outs
 
 def pgb_tile_job(path, k, X0, Y0, X1, Y1):
     """Rectangle of the rotated artwork at 2400/k dpi (full detail when k = 1): uint8 coverage, 255 = no ink.
@@ -167,7 +182,7 @@ def pgb_tile_job(path, k, X0, Y0, X1, Y1):
     for b in range(X0 // bh, (X1 - 1) // bh + 1):
         a = f.band(b); r0 = max(X0, b*bh) - b*bh; r1 = min(X1, b*bh + len(a)) - b*bh
         parts.append(a[r0:r1, bx0:bx1])
-    bits = np.unpackbits(np.concatenate(parts), axis=1, bitorder="little")[:, xlo - bx0*8: xhi - bx0*8]
+    bits = np.unpackbits(np.concatenate(parts), axis=1, bitorder="big")[:, xlo - bx0*8: xhi - bx0*8]
     T = bits[:, ::-1].T                          # rows = rotated Y, cols = rotated X
     if k > 1:
         hh, ww = (T.shape[0] // k) * k, (T.shape[1] // k) * k
@@ -178,12 +193,12 @@ def pgb_tile_job(path, k, X0, Y0, X1, Y1):
 def pgb_tiff_job(path, out):
     """Full-resolution 1-bit Deflate TIFF (original orientation), one strip per band."""
     f = PGBFile(pgb_info(path)); i = f.i; w, h, rps = i["W"], i["H"], i["bh"]; rb = (w + 7) // 8
-    rev = bytes(int(f"{v:08b}"[::-1], 2) for v in range(256)); offs, lens = [], []
+    offs, lens = [], []
     with open(out, "wb") as o:
         o.write(b"II*\0\0\0\0\0")
         for b in range(i["nb"]):
             if f.lines(b) <= 0: break
-            z = zlib.compress(f.band(b)[:, :rb].tobytes().translate(rev), 6); offs.append(o.tell()); lens.append(len(z)); o.write(z)
+            z = zlib.compress(f.band(b)[:, :rb].tobytes(), 6); offs.append(o.tell()); lens.append(len(z)); o.write(z)
         def blob(fmt, vals):
             if o.tell() % 2: o.write(b"\0")
             at = o.tell(); o.write(struct.pack("<%d%s" % (len(vals), fmt), *vals)); return at
@@ -211,11 +226,32 @@ def pgb_profile_job(path, k, X0, Y0, X1, Y1, p0, p1, res=2400, aperture_mm=0.5):
 
 def ink_stats(plates, limit):
     """Peak total ink, % of area over the limit and per-plate coverage, from plate arrays (255 = no ink)."""
-    H = next(iter(plates.values()))["data"].shape[0]; peak = over = cells = 0
+    arr = {n: (p["lv"][max(p["lv"])] if "lv" in p else p["data"]) for n,p in plates.items()}
+    H = next(iter(arr.values())).shape[0]; peak = over = cells = 0
     for y in range(0, H, 512):  # in strips, so a big page does not need a second full copy in memory
-        tot = sum(255 - p["data"][y:y+512].astype(np.uint16) for p in plates.values())
+        tot = sum(255 - a[y:y+512].astype(np.uint16) for a in arr.values())
         peak = max(peak, int(tot.max())); over += int((tot > limit*2.55 + .5).sum()); cells += tot.size
-    return peak/2.55, over/cells*100, {n: (255 - float(p["data"].mean()))/2.55 for n,p in plates.items()}
+    return peak/2.55, over/cells*100, {n: (255 - float(a.mean()))/2.55 for n,a in arr.items()}
+
+# ---------- process colours: Neugebauer model with real overprint colours (SWOP-like), instead of multiplying four tints ----------
+NEUG = None
+def neugebauer(c, m, y, k):
+    """Colour of C/M/Y/K dot areas (arrays 0..1) printed on white paper, as float RGB 0..255."""
+    global NEUG
+    if NEUG is None:
+        base = {(0,0,0): (255,255,255), (1,0,0): (0,174,239), (0,1,0): (236,0,140), (0,0,1): (255,242,0),
+                (1,1,0): (46,49,146), (1,0,1): (0,166,81), (0,1,1): (237,28,36), (1,1,1): (54,54,56)}
+        NEUG = np.zeros((2,2,2,2,3), np.float32)
+        for (ci,mi,yi), rgb in base.items(): NEUG[ci,mi,yi,0] = rgb; NEUG[ci,mi,yi,1] = np.array(rgb, np.float32) * np.array((35,31,32), np.float32) / 255
+    out = 0
+    for ci in (0,1):
+        wc = c if ci else 1-c
+        for mi in (0,1):
+            wm = wc * (m if mi else 1-m)
+            for yi in (0,1):
+                wy = wm * (y if yi else 1-y)
+                for ki in (0,1): out = out + (wy * (k if ki else 1-k))[..., None] * NEUG[ci,mi,yi,ki]
+    return out
 
 # ---------- look and feel ----------
 BG, PANEL, BORDER, MAT, ACCENT, TEXT, MUTED = "#FFFFFF", "#F4F4F5", "#E4E4E7", "#27272A", "#2563EB", "#18181B", "#71717A"
@@ -313,7 +349,7 @@ class App:
         s.dpi = tk.IntVar(value=s.cfg.get("dpi",600)); s.odpi = tk.IntVar(value=s.cfg.get("odpi",2400)); s.lpi = tk.DoubleVar(value=s.cfg.get("lpi",150))
         s.dots = tk.BooleanVar(); s.grey = tk.BooleanVar(); s.opacity = tk.IntVar(value=100)
         s.cur = ""; s.rows = {}; s.meta = {}; s.meta_todo = []; s.meta_job = None; s.exp = tk.StringVar(value="png")
-        s.opx = set(); s.groups = {}; s.pgb = None; s.pool = None; s.pgbjob = None; s.busy = ""
+        s.opx = set(); s.pgb_dpi = 150; s.groups = {}; s.pgb = None; s.pool = None; s.pgbjob = None; s.busy = ""
         root.protocol("WM_DELETE_WINDOW", s.quit)
         s.build(); s.load_folder(s.cfg.get("folder"))
 
@@ -417,7 +453,7 @@ class App:
         combo(g, s.shape, list(SPOTS), s.draw).grid(row=1, column=0, sticky="ew", pady=(2,8))
         s.num_entry(g, s.lpi, 6, s.draw).grid(row=1, column=1, sticky="ew", padx=(8,0), pady=(2,8), ipady=3)
         caption(g, "Page DPI").grid(row=2, column=0, sticky="w"); caption(g, "Detail DPI").grid(row=2, column=1, sticky="w", padx=(8,0))
-        combo(g, s.dpi, [150,300,600,1200,2400], lambda: (s.dpi.set(150) if s.pgb else None, s.separate(fit=True))).grid(row=3, column=0, sticky="ew", pady=(2,8))
+        combo(g, s.dpi, [150,300,600,1200,2400], lambda: s.reopen_pgb() if s.pgb else s.separate(fit=True)).grid(row=3, column=0, sticky="ew", pady=(2,8))
         combo(g, s.odpi, [0,1200,2400,4800], lambda: (setattr(s, "tile", None), s.draw())).grid(row=3, column=1, sticky="ew", padx=(8,0), pady=(2,8))
         oh = tk.Frame(f, bg=BG); oh.pack(fill="x"); caption(oh, "Ink opacity").pack(side="left")
         s.op_lbl = tk.Label(oh, text="100%", font=FONTS["mono"], bg=BG, fg=MUTED); s.op_lbl.pack(side="right")
@@ -575,7 +611,7 @@ class App:
             old = s.dpi.get(); new = {k: var.get() for _,k,var,_ in rows}
             s.save_cfg(subfolders=sub.get(), **new)
             for k in ("dpi","odpi","lpi","unit","shape"): getattr(s,k).set(new[k])
-            if s.pgb: s.dpi.set(150)
+            if s.pgb: s.reopen_pgb()
             s.tile = None
             win.destroy(); s.load_folder(s.cfg.get("folder"))
             if s.doc and old != new["dpi"]: s.separate(fit=True)
@@ -611,15 +647,17 @@ class App:
             if s.pool: s.pool.shutdown(wait=False, cancel_futures=True)
         except Exception: pass
         s.root.destroy()
-    def open_pgb_group(s, key, infos):
+    def open_pgb_group(s, key, infos, dpi=None):
         s.stop(s.sepjob); s.stop(s.tilejob); s.stop(s.pgbjob); s.sepjob = s.tilejob = None
         s.gen += 1; s.tile = None; s.tile_fail = -1
         s.doc = None; s.page = 0; s.undo = []; s.cur = key; s.hl()
         if s.plates: s.keep = s.plates
-        s.plates = {}; s.mask = None; s.dots.set(False); s.dpi.set(150)  # a PGB is already screened: no dot simulation
-        s.pgb = dict(key=key, infos=infos, job=infos[0]["job"], sc=16)
+        dpi = dpi or s.pgb_dpi; s.pgb_dpi = dpi; sc = 2400 // dpi   # PGB jobs open at 150 dpi unless you choose more
+        s.plates = {}; s.mask = None; s.dots.set(False); s.dpi.set(dpi)  # a PGB is already screened: no dot simulation
+        s.pgb = dict(key=key, infos=infos, job=infos[0]["job"], sc=sc, levels=sorted({16, sc}, reverse=True))
+        pgb_prune_cache()
         s.plate_panel(); s.sync_ui(); s.cv.delete("all"); s.root.config(cursor="watch")
-        job = s.pgbjob = dict(f={i["color"]: s.submit(pgb_preview_job, i["path"], 16) for i in infos}, infos=infos, cancel=False, proc=None)
+        job = s.pgbjob = dict(f={i["color"]: s.submit(pgb_preview_job, i["path"], s.pgb["levels"]) for i in infos}, infos=infos, cancel=False, proc=None)
         s.busy = f"Decoding {len(infos)} plates…"; s.draw(); s.poll_pgb(job)
     def poll_pgb(s, job):
         if job is not s.pgbjob: return
@@ -633,10 +671,21 @@ class App:
             s.status.config(text="Decoding failed"); return messagebox.showerror("PGB", f"Could not decode the plates:\n{ex}")
         s.keep = {}; s.plates = {}
         for i in job["infos"]:
-            name = i["color"]; color = PROCESS[name][0] if name in PROCESS else (i["rgb"] or (90,90,90))
-            s.plates[name] = dict(color=color, angle=tk.DoubleVar(value=0), on=tk.BooleanVar(value=True), op=tk.IntVar(value=100), data=data[name])
+            name = i["color"]
+            if name in PROCESS: color = PROCESS[name][0]
+            elif i.get("cmyk"): color = tuple(int(round(float(v))) for v in neugebauer(*[np.full((1,1), c, np.float32) for c in i["cmyk"]])[0,0])  # spot colour as the RIP's CMYK equivalent
+            else: color = i["rgb"] or (90,90,90)
+            lv = {sc_: np.rot90(np.load(pth, mmap_mode="r")) for sc_,pth in data[name].items()}
+            s.plates[name] = dict(color=color, angle=tk.DoubleVar(value=0), on=tk.BooleanVar(value=True), op=tk.IntVar(value=100), data=lv[s.pgb["sc"]], lv=lv)
         s.mask = None; s.plate_panel(); s.fit(); s.sync_ui()
         s.status.config(text=f"{s.pgb['job']}  ·  {len(s.plates)} plates  ·  {job['infos'][0]['res']} dpi  ·  zoom in for full detail")
+    def reopen_pgb(s):  # the Page DPI box was changed while a PGB is open: rebuild the overview at that resolution
+        want = s.dpi.get(); cur = s.pgb["sc"] and 2400 // s.pgb["sc"]
+        if want not in (150, 300, 600): want = min((150, 300, 600), key=lambda v: abs(v - want))
+        if want == 600 and not messagebox.askyesno("600 dpi overview", "A 600 dpi overview uses about 2.3 GB of disk space for this job and takes several minutes the first time (only once; it is cached).\n\nContinue?"):
+            want = cur
+        s.dpi.set(want)
+        if want != cur: s.open_pgb_group(s.pgb["key"], s.pgb["infos"], want)
     def start_pgb_tile(s):  # decode only the part you are looking at, at the best resolution the zoom needs
         P = s.pgb; infos = P["infos"]; sc = P["sc"]; W,H = s.size(); i0 = infos[0]
         cw, ch, z = s.cv.winfo_width(), s.cv.winfo_height(), s.z
@@ -783,6 +832,12 @@ class App:
         if fit: s.fit()
         s.status.config(text=f"Page {s.page+1}/{len(s.doc)} · {len(s.plates)} plates · {s.dpi.get()} dpi")
     # ---------- plate-machine detail: re-render only the visible area at the plate machine's dpi ----------
+    def sample(s, a, box, size, mode):
+        """Resize the part of array a under box. Only that part is copied, so huge memory-mapped plates stay cheap."""
+        Hh, Ww = a.shape; x0, y0, x1, y1 = box
+        ix0, iy0 = max(0, int(np.floor(x0)) - 2), max(0, int(np.floor(y0)) - 2); ix1, iy1 = min(Ww, int(np.ceil(x1)) + 2), min(Hh, int(np.ceil(y1)) + 2)
+        sub = np.ascontiguousarray(a[iy0:iy1, ix0:ix1])
+        return Image.fromarray(sub).resize(size, mode, box=(x0-ix0, y0-iy0, x1-ix0, y1-iy0))
     def source(s, x0, y0, w, h, z):  # plate arrays + sampling box (+ whether the detail tile is used)
         W,H = s.size(); dpi = s.dpi.get()
         x1, y1 = min(W, x0+w/z), min(H, y0+h/z)
@@ -793,6 +848,12 @@ class App:
             b = ((x0*f-T["x0"])*k, (y0*f-T["y0"])*k, (x1*f-T["x0"])*k, (y1*f-T["y0"])*k)
             if b[0] >= -2 and b[1] >= -2 and b[2] <= tw+2 and b[3] <= th+2 and not (T.get("k", 1) > 1 and w/max(1e-9, b[2]-b[0]) > 1.5):
                 return T["data"], (max(0,b[0]), max(0,b[1]), min(tw,b[2]), min(th,b[3])), True
+        if s.pgb and len(s.pgb["levels"]) > 1:  # use the coarsest overview that is still sharp enough at this zoom
+            sb = s.pgb["sc"]; lv = max((l for l in s.pgb["levels"] if z*l/sb <= 1), default=min(s.pgb["levels"]))
+            if lv != sb:
+                i0 = s.pgb["infos"][0]; dyb, dyl = i0["W"] - (i0["W"]//sb)*sb, i0["W"] - (i0["W"]//lv)*lv; f = sb/lv
+                ya, yb_ = (y0*sb + dyb - dyl)/lv, (y1*sb + dyb - dyl)/lv
+                return {n: p["lv"][lv] for n,p in s.plates.items()}, (x0*f, ya, x1*f, yb_), False
         return {n: p["data"] for n,p in s.plates.items()}, (x0, y0, x1, y1), False
     def detail_label(s):
         if s.pgb:
@@ -934,30 +995,34 @@ class App:
             cell = dpi/s.lpi.get()*z  # screen pixels per halftone cell
             dots = s.dots.get() and cell >= 6 and not s.pgb
             ss = 1 if quick else (3 if cell < 12 else 2 if cell < 40 else 1)  # anti-aliasing sub-samples
-            src, box, used = s.source(x0, y0, w, h, z)
+            proc = {}; src, box, used = s.source(x0, y0, w, h, z)
             zz = w/max(1e-9, box[2]-box[0])  # screen pixels per source pixel
             for n,p in s.plates.items():
                 if not p["on"].get(): continue
                 if dots:
-                    im = Image.fromarray(src[n]).resize((w*ss,h*ss), Image.BILINEAR if zz>1 else Image.BOX, box=box)
+                    im = s.sample(src[n], box, (w*ss,h*ss), Image.BILINEAR if zz>1 else Image.BOX)
                     ink16 = (255-np.asarray(im)).astype(np.uint16)*257
                     hit = ink16 > s.thr_map(x0, y0, w, h, z, ss, p["angle"].get())
                     ink = hit.reshape(h,ss,w,ss).sum((1,3), dtype=np.float32)/(ss*ss) if ss>1 else hit.astype(np.float32)
                 else:
-                    im = Image.fromarray(src[n]).resize((w,h), Image.NEAREST if (s.pgb and used and zz>1) else Image.BICUBIC if zz>1 else Image.BOX, box=box)
+                    im = s.sample(src[n], box, (w,h), Image.NEAREST if (s.pgb and used and zz>1) else Image.BICUBIC if zz>1 else Image.BOX)
                     ink = 1-np.asarray(im, np.float32)/255
                 if "op" in p and p["op"].get() != 100: ink = ink * (p["op"].get()/100)   # per-plate transparency
-                rgb *= 1-ink[...,None]*(1-np.array(p["color"], np.float32)/255)
+                if n in PROCESS and tuple(p["color"]) == tuple(PROCESS[n][0]): proc[n] = ink   # standard process ink: combined below
+                else: rgb *= 1-ink[...,None]*(1-np.array(p["color"], np.float32)/255)         # spot / recoloured plate: sits on top
+            if proc:
+                z0 = np.zeros((h, w), np.float32); g = lambda n: proc.get(n, z0)
+                rgb = neugebauer(g("Cyan"), g("Magenta"), g("Yellow"), g("Black")) * (rgb / 255)
         if s.grey.get(): rgb[:] = (rgb @ np.array([.299,.587,.114], np.float32))[...,None]
         rgb = 255-(255-rgb)*(s.opacity.get()/100)
         rgb = rgb.astype(np.uint8)
         if overlay and s.tac.get():  # measured on all plates at full resolution
             if s.mask is None:
-                total = sum(255-p["data"].astype(np.uint16) for p in s.plates.values())
+                total = sum(255-(p["lv"][max(p["lv"])] if "lv" in p else p["data"]).astype(np.uint16) for p in s.plates.values())
                 s.mask = Image.fromarray((total > s.limit.get()*2.55+.5).astype(np.uint8)*255)
-            vh,vw = rgb.shape[:2]
-            m = s.mask.resize((vw,vh), Image.NEAREST if z>=1 else Image.BOX,
-                              box=(x0, y0, min(W, x0+w/z), min(H, y0+h/z)))
+            vh,vw = rgb.shape[:2]; fm = s.mask.size[0]/W   # the mask may be coarser than the plates (PGB overview)
+            m = s.mask.resize((vw,vh), Image.NEAREST if z*fm>=1 else Image.BOX,
+                              box=(x0*fm, y0*fm, min(W, x0+w/z)*fm, min(H, y0+h/z)*fm))
             rgb[np.asarray(m) > 0] = (0,255,0)
         return Image.fromarray(rgb)
     def draw(s):  # merge bursts of events into one repaint
