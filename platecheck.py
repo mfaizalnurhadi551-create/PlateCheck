@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """PlateCheck: separation preview. Needs Ghostscript and: pip install pymupdf pillow numpy"""
-import base64, concurrent.futures as cf, glob, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, threading, time, zlib
+import base64, ctypes, concurrent.futures as cf, glob, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, threading, time, zlib
 import types
 import tkinter as tk
 import tkinter.font as tkfont
@@ -64,6 +64,8 @@ def pgb_info(path):
     cm = re.search(r"/CMYKEquivalent\s*\[\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)", h)
     info = dict(path=path, job=base, color=name, cmyk=tuple(float(v) for v in cm.groups()) if cm else None, rgb=tuple(round(float(v)*255) for v in rgb.groups()) if rgb else None,
                 bh=num("BandHeight"), bl=num("BytesInLine"), nb=num("MaxBand"), W=num("ImageWidth"), H=num("ImageHeight"),
+                pu=num("PackingUnit") or 8, hbf=bool(re.search(r"/HighByteFirst\s+true", h)),
+                device=(re.search(r"/DeviceName\s*\((.*?)\)", h) or [0, ""])[1], cassette=(re.search(r"/cassette\s*\((.*?)\)", h) or [0, ""])[1].strip(),
                 res=num("XResolution") or 2400, nsep=num("NumSeparations"), jobno=num("JobNumber"), page=num("PageNumber"))
     info["key"] = (info["jobno"], info["page"], info["W"], info["H"], base)
     return info
@@ -83,6 +85,25 @@ def pgb_group(paths):
     for infos in groups.values():
         infos.sort(key=pgb_plate_rank); out[infos[0]["path"]] = infos
     return out
+
+_DEC = False
+def pgb_lib():
+    """The compiled helpers (pgbdec.c) if they are installed next to the app, else None (a slower Python path is used)."""
+    global _DEC
+    if _DEC is not False: return _DEC
+    _DEC = None
+    names = ["pgbdec.dll"] if sys.platform == "win32" else ["libpgbdec.dylib"] if sys.platform == "darwin" else ["libpgbdec.so"]
+    for d in (getattr(sys, "_MEIPASS", None), os.path.dirname(os.path.abspath(__file__)), os.getcwd()):
+        for n in names:
+            if d and os.path.exists(os.path.join(d, n)):
+                try:
+                    lib = ctypes.CDLL(os.path.join(d, n)); V, I, L = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64
+                    lib.pgb_unpack.argtypes = [ctypes.c_char_p, L, V, L, L]; lib.pgb_unpack.restype = I
+                    lib.pgb_finish.argtypes = [V, I, I, I]; lib.pgb_finish.restype = None
+                    lib.pgb_rowsum16.argtypes = [V, I, I, I, V]; lib.pgb_rowsum16.restype = None
+                    _DEC = lib; return lib
+                except Exception: pass
+    return None
 
 def pgb_unpack(x, size):
     """Expand one compressed band. The result is still XOR-delta coded."""
@@ -129,9 +150,18 @@ class PGBFile:
         if self.sizes[b]:
             with open(self.i["path"], "rb") as f: f.seek(self.offs[b]); x = f.read(self.sizes[b])
         else: x = b""
+        g = self.i["pu"] // 8; lib = pgb_lib()
+        if lib:   # compiled path: unpack, delta-decode and word-swap in C
+            cap = ln*bl + 70000; out = np.zeros(cap, np.uint8); rc = lib.pgb_unpack(x, len(x), out.ctypes.data, ln*bl, cap)
+            if rc: raise ValueError(f"PGB band {b} could not be decoded (code {rc})")
+            a = out[:ln*bl].reshape(ln, bl); swap8 = g == 8 and not self.i["hbf"] and bl % 8 == 0
+            lib.pgb_finish(a.ctypes.data, ln, bl, int(swap8))
+            if g > 1 and not swap8 and not self.i["hbf"] and bl % g == 0: a = np.ascontiguousarray(a.reshape(ln, bl // g, g)[:, :, ::-1]).reshape(ln, bl)
+            return a
         raw = np.frombuffer(pgb_unpack(x, ln*bl), np.uint8, ln*bl)
-        a = np.bitwise_xor.accumulate(raw.reshape(ln, bl), axis=0)
-        return np.ascontiguousarray(a.reshape(ln, bl // 8, 8)[:, :, ::-1]).reshape(ln, bl)
+        a = np.bitwise_xor.accumulate(raw.reshape(ln, bl), axis=0)   # PackingUnit 64 with HighByteFirst false: bytes sit reversed inside every 8-byte word
+        if g > 1 and not self.i["hbf"] and bl % g == 0: a = np.ascontiguousarray(a.reshape(ln, bl // g, g)[:, :, ::-1]).reshape(ln, bl)
+        return a
 
 def pgb_cache_dir():
     d = os.path.join(os.path.dirname(CFG), ".platecheck_cache"); os.makedirs(d, exist_ok=True); return d
@@ -146,42 +176,85 @@ def pgb_prune_cache(limit_gb=12):
             total -= os.path.getsize(p_); os.remove(p_)
     except Exception: pass
 
+PGBX_SW = 1024   # stripe width in bytes (8192 pixels)
+def pgbx_path(path):
+    st = os.stat(path); return os.path.join(pgb_cache_dir(), hashlib.sha1(f"v3|{os.path.abspath(path)}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest() + ".pgbx")
+
+class PGBXWriter:
+    def __init__(self, path, info):
+        self.path, self.i = path, info; self.ns = -(-info["bl"] // PGBX_SW); n = info["nb"]
+        self.f = open(path + ".tmp", "wb"); self.f.write(b"PGBX1\0\0\0" + struct.pack("<6I", n, info["bh"], info["bl"], info["W"], info["H"], PGBX_SW)); self.f.write(b"\0" * (n*self.ns*12))
+        self.offs = np.zeros((n, self.ns), np.uint64); self.lens = np.zeros((n, self.ns), np.uint32)
+    def add_band(self, b, a):
+        for si in range(self.ns):
+            z = zlib.compress(np.ascontiguousarray(a[:, si*PGBX_SW:(si+1)*PGBX_SW]).tobytes(), 1)
+            self.offs[b, si] = self.f.tell(); self.lens[b, si] = len(z); self.f.write(z)
+    def close(self):
+        self.f.seek(32); self.f.write(self.offs.tobytes()); self.f.write(self.lens.tobytes()); self.f.close(); os.replace(self.path + ".tmp", self.path)
+
+class PGBXReader:
+    def __init__(self, path, info):
+        self.i = info; self.f = open(path, "rb"); h = self.f.read(32); n, self.bh, self.bl, self.W, self.H, self.sw = struct.unpack("<6I", h[8:32]); self.ns = -(-self.bl // self.sw)
+        idx = self.f.read(n*self.ns*12); self.offs = np.frombuffer(idx[:n*self.ns*8], np.uint64).reshape(n, self.ns); self.lens = np.frombuffer(idx[n*self.ns*8:], np.uint32).reshape(n, self.ns)
+    def block(self, b, r0, r1, bx0, bx1):
+        ln = min(self.bh, self.H - b*self.bh); parts = []
+        for si in range(bx0 // self.sw, (bx1 - 1) // self.sw + 1):
+            wd = min(self.sw, self.bl - si*self.sw); self.f.seek(int(self.offs[b, si]))
+            raw = np.frombuffer(zlib.decompress(self.f.read(int(self.lens[b, si]))), np.uint8).reshape(ln, wd)
+            parts.append(raw[r0:r1, max(bx0 - si*self.sw, 0): min(bx1 - si*self.sw, wd)])
+        return np.concatenate(parts, axis=1)
+
 def pgb_preview_job(path, scales):
-    """Whole plate area-averaged by each scale s (2400/s dpi). One decoding pass writes every scale to a memory-mapped .npy file
-    (uint8, 255 = no ink, NOT rotated; the app rotates the view). Returns {scale: file}. Existing files are reused."""
+    """One decoding pass over the plate: writes the overview at every scale s (2400/s dpi) as memory-mapped .npy files
+    (uint8, 255 = no ink, not rotated). Without the compiled helpers it also writes the decoded bands as compressed
+    stripes (.pgbx) so zooming stays fast. Returns {scale: file}. Existing files are reused."""
     st = os.stat(path); base = hashlib.sha1(f"v2|{os.path.abspath(path)}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()
     outs = {s_: os.path.join(pgb_cache_dir(), f"{base}_{s_}.npy") for s_ in scales}
-    todo = [s_ for s_ in scales if not os.path.exists(outs[s_])]
-    if not todo: return outs
+    lib = pgb_lib(); todo = [s_ for s_ in scales if not os.path.exists(outs[s_])]; xp = pgbx_path(path); need_x = lib is None and not os.path.exists(xp)
+    if not todo and not need_x: return outs
     f = PGBFile(pgb_info(path)); i = f.i; dims = {s_: (i["H"] // s_, i["W"] // s_) for s_ in todo}
     mm = {s_: np.lib.format.open_memmap(outs[s_] + ".tmp", mode="w+", dtype=np.uint8, shape=dims[s_]) for s_ in todo}
-    carry = {s_: None for s_ in todo}; row = {s_: 0 for s_ in todo}
+    fast = lib is not None and 16 in todo and i["bl"] >= 2*dims[16][1]; other = [s_ for s_ in todo if not (fast and s_ == 16)]
+    carry = {s_: None for s_ in other}; row = {s_: 0 for s_ in other}; wr = PGBXWriter(xp, i) if need_x else None
+    if fast: acc = np.zeros(dims[16][1] + 8, np.uint32); filled = 0; row16 = 0; w16 = dims[16][1]
     for b in range(i["nb"]):
         ln = f.lines(b)
         if ln <= 0: break
-        a = f.band(b); cols = {s_: np.empty((ln, dims[s_][1]), np.uint16) for s_ in todo}
+        a = f.band(b)
+        if wr: wr.add_band(b, a)
+        if fast:   # 16 x 16 pixel blocks: count the ink bits in C, one output line per 16 input lines
+            r = 0
+            while r < ln:
+                take = min(16 - filled, ln - r); lib.pgb_rowsum16(a.ctypes.data + r*i["bl"], take, i["bl"], w16, acc.ctypes.data); filled += take; r += take
+                if filled == 16:
+                    if row16 < dims[16][0]: mm[16][row16] = np.uint8(np.round(255 - acc[:w16] * (255.0 / 256)))
+                    row16 += 1; acc[:] = 0; filled = 0
+        if not other: continue
+        cols = {s_: np.empty((ln, dims[s_][1]), np.uint16) for s_ in other}
         for r in range(0, ln, 256):   # in chunks: unpacking a whole band at once would need 250 MB
             bits = np.unpackbits(a[r:r+256], axis=1)
-            for s_ in todo:
+            for s_ in other:
                 w = dims[s_][1]; cols[s_][r:r+256] = bits[:, :w*s_].reshape(len(bits), w, s_).sum(2, dtype=np.uint16)
-        for s_ in todo:
+        for s_ in other:
             c = cols[s_] if carry[s_] is None else np.concatenate([carry[s_], cols[s_]]); m = len(c) // s_
             if m: mm[s_][row[s_]:row[s_]+m] = np.uint8(np.round(255 - c[:m*s_].reshape(m, s_, -1).sum(1, dtype=np.uint32) * (255.0 / (s_*s_))))
             row[s_] += m; carry[s_] = c[m*s_:]
     for s_ in todo:
         mm[s_].flush(); del mm[s_]; os.replace(outs[s_] + ".tmp", outs[s_])
+    if wr: wr.close()
     return outs
 
 def pgb_tile_job(path, k, X0, Y0, X1, Y1):
     """Rectangle of the rotated artwork at 2400/k dpi (full detail when k = 1): uint8 coverage, 255 = no ink.
     X/Y are rotated-image pixels at full resolution and must be multiples of k."""
     f = PGBFile(pgb_info(path)); i = f.i; Wo = i["W"]; bh = i["bh"]
+    xp = pgbx_path(path); rd = PGBXReader(xp, i) if os.path.exists(xp) else None   # decoded stripes: no RIP decoding needed
     xlo, xhi = Wo - Y1, Wo - Y0                 # rotated Y is original x, mirrored
     bx0, bx1 = xlo // 8, (xhi + 7) // 8
     parts = []
     for b in range(X0 // bh, (X1 - 1) // bh + 1):
-        a = f.band(b); r0 = max(X0, b*bh) - b*bh; r1 = min(X1, b*bh + len(a)) - b*bh
-        parts.append(a[r0:r1, bx0:bx1])
+        ln = f.lines(b); r0 = max(X0, b*bh) - b*bh; r1 = min(X1, b*bh + ln) - b*bh
+        parts.append(rd.block(b, r0, r1, bx0, bx1) if rd else f.band(b)[r0:r1, bx0:bx1])
     bits = np.unpackbits(np.concatenate(parts), axis=1, bitorder="big")[:, xlo - bx0*8: xhi - bx0*8]
     T = bits[:, ::-1].T                          # rows = rotated Y, cols = rotated X
     if k > 1:
@@ -304,12 +377,13 @@ class Seg(tk.Frame):  # segmented control
 class Switch(tk.Canvas):
     def __init__(self, master, var, command=None, bg=BG):
         super().__init__(master, width=36, height=20, bg=bg, highlightthickness=0, cursor="hand2")
-        self.var, self.cmd = var, command; self.bind("<Button-1>", self.toggle); watch(self, var, self.paint); self.paint()
+        self.var, self.cmd, self.enabled = var, command, True; self.bind("<Button-1>", self.toggle); watch(self, var, self.paint); self.paint()
     def toggle(self, e=None):
+        if not self.enabled: return
         self.var.set(not self.var.get())
         if self.cmd: self.cmd()
     def paint(self):
-        self.delete("all"); on = self.var.get(); c = ACCENT if on else "#D4D4D8"
+        self.delete("all"); on = self.var.get(); c = ("#93C5FD" if on else "#E4E4E7") if not self.enabled else ACCENT if on else "#D4D4D8"
         self.create_oval(1,2,17,18,fill=c,outline=c); self.create_oval(19,2,35,18,fill=c,outline=c); self.create_rectangle(9,2,27,18,fill=c,outline=c)
         x = 20 if on else 4; self.create_oval(x,4,x+12,16,fill="#FFFFFF",outline="#FFFFFF")
 
@@ -447,15 +521,16 @@ class App:
         tk.Label(f, text="Click a plate name to set its transparency", font=FONTS["small"], bg=BG, fg=MUTED).pack(anchor="w", pady=(4,0))
         rule()
         f, head = section("Halftone & Proof")
-        Switch(head, s.dots, s.draw).pack(side="right"); tk.Label(head, text="Dots", font=FONTS["small"], bg=BG, fg=MUTED).pack(side="right", padx=(0,8))
+        s.ht_dots = Switch(head, s.dots, s.draw); s.ht_dots.pack(side="right"); tk.Label(head, text="Dots", font=FONTS["small"], bg=BG, fg=MUTED).pack(side="right", padx=(0,8))
         g = tk.Frame(f, bg=BG); g.pack(fill="x", pady=(10,0)); g.columnconfigure(0, weight=1, uniform="c"); g.columnconfigure(1, weight=1, uniform="c")
         caption(g, "Dot shape").grid(row=0, column=0, sticky="w"); caption(g, "Ruling (LPI)").grid(row=0, column=1, sticky="w", padx=(8,0))
-        combo(g, s.shape, list(SPOTS), s.draw).grid(row=1, column=0, sticky="ew", pady=(2,8))
-        s.num_entry(g, s.lpi, 6, s.draw).grid(row=1, column=1, sticky="ew", padx=(8,0), pady=(2,8), ipady=3)
+        s.ht_shape = combo(g, s.shape, list(SPOTS), s.draw); s.ht_shape.grid(row=1, column=0, sticky="ew", pady=(2,8))
+        s.ht_lpi = s.num_entry(g, s.lpi, 6, s.draw); s.ht_lpi.grid(row=1, column=1, sticky="ew", padx=(8,0), pady=(2,8), ipady=3)
         caption(g, "Page DPI").grid(row=2, column=0, sticky="w"); caption(g, "Detail DPI").grid(row=2, column=1, sticky="w", padx=(8,0))
-        combo(g, s.dpi, [150,300,600,1200,2400], lambda: s.reopen_pgb() if s.pgb else s.separate(fit=True)).grid(row=3, column=0, sticky="ew", pady=(2,8))
-        combo(g, s.odpi, [0,1200,2400,4800], lambda: (setattr(s, "tile", None), s.draw())).grid(row=3, column=1, sticky="ew", padx=(8,0), pady=(2,8))
-        oh = tk.Frame(f, bg=BG); oh.pack(fill="x"); caption(oh, "Ink opacity").pack(side="left")
+        s.ht_dpi = combo(g, s.dpi, [150,300,600,1200,2400], lambda: s.separate(fit=True)); s.ht_dpi.grid(row=3, column=0, sticky="ew", pady=(2,8))
+        s.ht_odpi = combo(g, s.odpi, [0,1200,2400,4800], lambda: (setattr(s, "tile", None), s.draw())); s.ht_odpi.grid(row=3, column=1, sticky="ew", padx=(8,0), pady=(2,8))
+        s.rip_lbl = tk.Label(f, text="", font=FONTS["small"], bg=BG, fg=MUTED, wraplength=232, justify="left")
+        oh = s.op_row = tk.Frame(f, bg=BG); oh.pack(fill="x"); caption(oh, "Ink opacity").pack(side="left")
         s.op_lbl = tk.Label(oh, text="100%", font=FONTS["mono"], bg=BG, fg=MUTED); s.op_lbl.pack(side="right")
         ttk.Scale(f, from_=10, to=100, variable=s.opacity, command=lambda v: (s.op_lbl.config(text=f"{int(float(v))}%"), s.draw())).pack(fill="x", pady=(2,8))
         ttk.Checkbutton(f, text="Greyscale preview", variable=s.grey, command=s.draw).pack(anchor="w")
@@ -611,7 +686,7 @@ class App:
             old = s.dpi.get(); new = {k: var.get() for _,k,var,_ in rows}
             s.save_cfg(subfolders=sub.get(), **new)
             for k in ("dpi","odpi","lpi","unit","shape"): getattr(s,k).set(new[k])
-            if s.pgb: s.reopen_pgb()
+            if s.pgb: s.dpi.set(150)
             s.tile = None
             win.destroy(); s.load_folder(s.cfg.get("folder"))
             if s.doc and old != new["dpi"]: s.separate(fit=True)
@@ -630,7 +705,7 @@ class App:
                 if key is None: return messagebox.showerror("Cannot open", "This PGB file is not supported (only /Compressed 7, 1-bit).")
                 s.groups[key] = gg[key]; path, g = key, gg[key]
             return s.open_pgb_group(path, g)
-        s.pgb = None; s.stop(s.pgbjob); s.pgbjob = None; s.busy = ""
+        s.pgb = None; s.stop(s.pgbjob); s.pgbjob = None; s.busy = ""; s.lock_halftone(False, "")
         try:
             s.doc = fitz.open(path); s.page = 0; s.undo = []; s.cur = path; s.hl(); s.sync_ui(); s.separate(fit=True)
         except Exception as ex: messagebox.showerror("Cannot open", str(ex))
@@ -652,10 +727,11 @@ class App:
         s.gen += 1; s.tile = None; s.tile_fail = -1
         s.doc = None; s.page = 0; s.undo = []; s.cur = key; s.hl()
         if s.plates: s.keep = s.plates
-        dpi = dpi or s.pgb_dpi; s.pgb_dpi = dpi; sc = 2400 // dpi   # PGB jobs open at 150 dpi unless you choose more
+        dpi = 150; sc = 16   # the overview is always 150 dpi; the real 2400 dpi bits are read on demand
         s.plates = {}; s.mask = None; s.dots.set(False); s.dpi.set(dpi)  # a PGB is already screened: no dot simulation
         s.pgb = dict(key=key, infos=infos, job=infos[0]["job"], sc=sc, levels=sorted({16, sc}, reverse=True))
-        pgb_prune_cache()
+        pgb_prune_cache(); i0 = infos[0]
+        s.lock_halftone(True, "As ripped by Harlequin: shown exactly as in the page buffer, nothing here can be edited.\n" + " · ".join(x for x in (f"{i0['res']} dpi", i0["device"], ("plate " + i0["cassette"]) if i0["cassette"] else "") if x))
         s.plate_panel(); s.sync_ui(); s.cv.delete("all"); s.root.config(cursor="watch")
         job = s.pgbjob = dict(f={i["color"]: s.submit(pgb_preview_job, i["path"], s.pgb["levels"]) for i in infos}, infos=infos, cancel=False, proc=None)
         s.busy = f"Decoding {len(infos)} plates…"; s.draw(); s.poll_pgb(job)
@@ -679,6 +755,12 @@ class App:
             s.plates[name] = dict(color=color, angle=tk.DoubleVar(value=0), on=tk.BooleanVar(value=True), op=tk.IntVar(value=100), data=lv[s.pgb["sc"]], lv=lv)
         s.mask = None; s.plate_panel(); s.fit(); s.sync_ui()
         s.status.config(text=f"{s.pgb['job']}  ·  {len(s.plates)} plates  ·  {job['infos'][0]['res']} dpi  ·  zoom in for full detail")
+    def lock_halftone(s, on, text):  # a PGB is already screened by the RIP: the halftone settings are shown but cannot be changed
+        for w in (s.ht_shape, s.ht_dpi, s.ht_odpi): w.configure(state="disabled" if on else "readonly")
+        s.ht_lpi.config(state="disabled" if on else "normal"); s.ht_dots.enabled = not on; s.ht_dots.paint()
+        s.rip_lbl.config(text=text)
+        if on: s.rip_lbl.pack(anchor="w", pady=(0,8), before=s.op_row)
+        else: s.rip_lbl.pack_forget()
     def reopen_pgb(s):  # the Page DPI box was changed while a PGB is open: rebuild the overview at that resolution
         want = s.dpi.get(); cur = s.pgb["sc"] and 2400 // s.pgb["sc"]
         if want not in (150, 300, 600): want = min((150, 300, 600), key=lambda v: abs(v - want))
@@ -868,10 +950,11 @@ class App:
         return f"Loading {o} dpi detail…" if (s.tilejob or s.tile_timer) else ""
     def want_tile(s):  # called after every repaint: once the view settles, fetch the detail
         if s.tile_timer: s.root.after_cancel(s.tile_timer); s.tile_timer = None
+        if s.tilejob: return   # a detail job is already running: wait for it (restarting it on every repaint meant it never finished)
         base = s.plates and s.mode.get() != "RGB" and s.z > 1 and s.tile_fail != s.gen
         if not (base and not s.pgbjob if s.pgb else base and s.doc and not s.sepjob and s.odpi.get() > s.dpi.get()): return
         if s.source(s.x, s.y, s.cv.winfo_width(), s.cv.winfo_height(), s.z)[2]: return
-        s.tile_timer = s.root.after(350, s.start_tile)
+        s.tile_timer = s.root.after(120 if s.pgb else 350, s.start_tile)
     def start_tile(s):
         s.tile_timer = None
         if s.pgb: return s.start_pgb_tile()
