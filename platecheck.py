@@ -166,9 +166,25 @@ class PGBFile:
 def pgb_cache_dir():
     d = os.path.join(os.path.dirname(CFG), ".platecheck_cache"); os.makedirs(d, exist_ok=True); return d
 
+def tmp_name(final):  # every process writes its own temp file, so two jobs for the same plate can never collide
+    return f"{final}.{os.getpid()}.{os.urandom(3).hex()}.tmp"
+
+def finish_file(tmp, final):
+    try: os.replace(tmp, final)
+    except OSError:   # another process finished the same file first (Windows refuses to replace a file in use): keep theirs
+        if os.path.exists(final):
+            try: os.remove(tmp)
+            except OSError: pass
+        else: raise
+
 def pgb_prune_cache(limit_gb=12):
-    """Keep the overview cache below limit_gb by deleting the least recently used files."""
+    """Keep the overview cache below limit_gb by deleting the least recently used files (and stale temp files)."""
     try:
+        d = pgb_cache_dir()
+        for n in os.listdir(d):
+            if n.endswith(".tmp") and time.time() - os.path.getmtime(os.path.join(d, n)) > 900:
+                try: os.remove(os.path.join(d, n))
+                except OSError: pass
         d = pgb_cache_dir(); fs = sorted((os.stat(os.path.join(d, n)) .st_atime, os.path.join(d, n)) for n in os.listdir(d))
         total = sum(os.path.getsize(p_) for _, p_ in fs)
         for _, p_ in fs:
@@ -183,14 +199,14 @@ def pgbx_path(path):
 class PGBXWriter:
     def __init__(self, path, info):
         self.path, self.i = path, info; self.ns = -(-info["bl"] // PGBX_SW); n = info["nb"]
-        self.f = open(path + ".tmp", "wb"); self.f.write(b"PGBX1\0\0\0" + struct.pack("<6I", n, info["bh"], info["bl"], info["W"], info["H"], PGBX_SW)); self.f.write(b"\0" * (n*self.ns*12))
+        self.tmp = tmp_name(path); self.f = open(self.tmp, "wb"); self.f.write(b"PGBX1\0\0\0" + struct.pack("<6I", n, info["bh"], info["bl"], info["W"], info["H"], PGBX_SW)); self.f.write(b"\0" * (n*self.ns*12))
         self.offs = np.zeros((n, self.ns), np.uint64); self.lens = np.zeros((n, self.ns), np.uint32)
     def add_band(self, b, a):
         for si in range(self.ns):
             z = zlib.compress(np.ascontiguousarray(a[:, si*PGBX_SW:(si+1)*PGBX_SW]).tobytes(), 1)
             self.offs[b, si] = self.f.tell(); self.lens[b, si] = len(z); self.f.write(z)
     def close(self):
-        self.f.seek(32); self.f.write(self.offs.tobytes()); self.f.write(self.lens.tobytes()); self.f.close(); os.replace(self.path + ".tmp", self.path)
+        self.f.seek(32); self.f.write(self.offs.tobytes()); self.f.write(self.lens.tobytes()); self.f.close(); finish_file(self.tmp, self.path)
 
 class PGBXReader:
     def __init__(self, path, info):
@@ -213,7 +229,8 @@ def pgb_preview_job(path, scales):
     lib = pgb_lib(); todo = [s_ for s_ in scales if not os.path.exists(outs[s_])]; xp = pgbx_path(path); need_x = lib is None and not os.path.exists(xp)
     if not todo and not need_x: return outs
     f = PGBFile(pgb_info(path)); i = f.i; dims = {s_: (i["H"] // s_, i["W"] // s_) for s_ in todo}
-    mm = {s_: np.lib.format.open_memmap(outs[s_] + ".tmp", mode="w+", dtype=np.uint8, shape=dims[s_]) for s_ in todo}
+    tmps = {s_: tmp_name(outs[s_]) for s_ in todo}
+    mm = {s_: np.lib.format.open_memmap(tmps[s_], mode="w+", dtype=np.uint8, shape=dims[s_]) for s_ in todo}
     fast = lib is not None and 16 in todo and i["bl"] >= 2*dims[16][1]; other = [s_ for s_ in todo if not (fast and s_ == 16)]
     carry = {s_: None for s_ in other}; row = {s_: 0 for s_ in other}; wr = PGBXWriter(xp, i) if need_x else None
     if fast: acc = np.zeros(dims[16][1] + 8, np.uint32); filled = 0; row16 = 0; w16 = dims[16][1]
@@ -240,7 +257,7 @@ def pgb_preview_job(path, scales):
             if m: mm[s_][row[s_]:row[s_]+m] = np.uint8(np.round(255 - c[:m*s_].reshape(m, s_, -1).sum(1, dtype=np.uint32) * (255.0 / (s_*s_))))
             row[s_] += m; carry[s_] = c[m*s_:]
     for s_ in todo:
-        mm[s_].flush(); del mm[s_]; os.replace(outs[s_] + ".tmp", outs[s_])
+        mm[s_].flush(); del mm[s_]; finish_file(tmps[s_], outs[s_])
     if wr: wr.close()
     return outs
 
@@ -338,19 +355,28 @@ def neugebauer(c, m, y, k):
     if NEUG is None:
         base = {(0,0,0): (255,255,255), (1,0,0): (0,174,239), (0,1,0): (236,0,140), (0,0,1): (255,242,0),
                 (1,1,0): (46,49,146), (1,0,1): (0,166,81), (0,1,1): (237,28,36), (1,1,1): (54,54,56)}
-        NEUG = np.zeros((2,2,2,2,3), np.float32)
-        for (ci,mi,yi), rgb in base.items(): NEUG[ci,mi,yi,0] = rgb; NEUG[ci,mi,yi,1] = np.array(rgb, np.float32) * np.array((35,31,32), np.float32) / 255
-    out = 0
-    for ci in (0,1):
-        wc = c if ci else 1-c
-        for mi in (0,1):
-            wm = wc * (m if mi else 1-m)
-            for yi in (0,1):
-                wy = wm * (y if yi else 1-y)
-                for ki in (0,1): out = out + (wy * (k if ki else 1-k))[..., None] * NEUG[ci,mi,yi,ki]
+        P = np.zeros((2,2,2,2,3), np.float32)
+        for (ci,mi,yi), rgb in base.items(): P[ci,mi,yi,0] = rgb; P[ci,mi,yi,1] = np.array(rgb, np.float32) * np.array((35,31,32), np.float32) / 255
+        NEUG = P.reshape(16, 3)
+    h, w = c.shape; two = lambda a: np.stack([1 - a, a])
+    w1 = (two(c)[:, None] * two(m)[None]).reshape(4, h, w); w2 = (w1[:, None] * two(y)[None]).reshape(8, h, w); w3 = (w2[:, None] * two(k)[None]).reshape(16, h*w)
+    out = np.empty((h, w, 3), np.float32)
+    for ch in range(3): out[..., ch] = (NEUG[:, ch] @ w3).reshape(h, w)
     return out
 
-MACHINE_DPI, MACHINE_LPI = 2400, 175   # the one plate setter used here
+MACHINE_DPI, MACHINE_LPI = 2400, 175   # the one plate setter used here (dot shape is always Euclidean)
+
+def rot_pt(k, x, y, W, H):
+    """Point (x, y) in a W x H image after k counter-clockwise quarter turns: returns x, y, new W, new H."""
+    for _ in range(k % 4): x, y, W, H = y, W - x, H, W
+    return x, y, W, H
+def unrot_pt(k, x, y, W, H):
+    """Inverse of rot_pt: (x, y) in the rotated W x H image back to the unrotated image."""
+    for _ in range(k % 4): x, y, W, H = H - y, x, H, W
+    return x, y, W, H
+def rot_rect(k, r, W, H):
+    (xa, ya), (xb, yb) = rot_pt(k, r[0], r[1], W, H)[:2], rot_pt(k, r[2], r[3], W, H)[:2]
+    return min(xa, xb), min(ya, yb), max(xa, xb), max(ya, yb)
 
 # ---------- look and feel ----------
 BG, PANEL, BORDER, MAT, ACCENT, TEXT, MUTED = "#FFFFFF", "#F4F4F5", "#E4E4E7", "#27272A", "#2563EB", "#18181B", "#71717A"
@@ -445,11 +471,11 @@ class App:
         s.z, s.x, s.y = 0.2, 0.0, 0.0; s.start = s.measure = None; s.tables = {}; s.tcache = {}; s.quick = False; s.hq = None; s.sepjob = None; s.keep = {}; s.gen = 0; s.tile = None; s.tilejob = None; s.tile_timer = None; s.tile_fail = -1
         s.tmp = tempfile.TemporaryDirectory()
         s.tool = tk.StringVar(value="Pan"); s.unit = tk.StringVar(value=s.cfg.get("unit","mm"))
-        s.mode = tk.StringVar(value="CMYK + Spot"); s.shape = tk.StringVar(value=s.cfg.get("shape","Round"))
+        s.mode = tk.StringVar(value="CMYK + Spot"); s.shape = tk.StringVar(value=s.cfg.get("shape","Euclidean"))
         s.dpi = tk.IntVar(value=s.cfg.get("dpi",600)); s.odpi = tk.IntVar(value=s.cfg.get("odpi",MACHINE_DPI)); s.lpi = tk.DoubleVar(value=s.cfg.get("lpi",MACHINE_LPI))
         s.dots = tk.BooleanVar(); s.grey = tk.BooleanVar(); s.opacity = tk.IntVar(value=100)
         s.cur = ""; s.rows = {}; s.meta = {}; s.meta_todo = []; s.meta_job = None; s.exp = tk.StringVar(value="png")
-        s.opx = set(); s.pgb_dpi = 150; s.groups = {}; s.pgb = None; s.pool = None; s.pgbjob = None; s.busy = ""
+        s.opx = set(); s.rot_pref = 0; s.pgb_dpi = 150; s.groups = {}; s.pgb = None; s.pool = None; s.pgbjob = None; s.busy = ""
         root.protocol("WM_DELETE_WINDOW", s.quit)
         s.build(); s.load_folder(s.cfg.get("folder"))
 
@@ -478,10 +504,10 @@ class App:
         s.page_lbl = tk.Label(L, text="–", font=FONTS["mono"], bg=BG, fg=TEXT, width=5); s.page_lbl.pack(side="left")
         Btn(L, "›", lambda: s.turn(1), kind="ghost", padx=7).pack(side="left")
         C = tk.Frame(top, bg=BG); C.grid(row=0, column=1, pady=9)
-        Seg(C, ["Pan", "Measure", "Profile", "Text", "Box", "Line"], s.tool).pack(side="left")
+        Seg(C, ["Pan", "Zoom", "Measure", "Profile", "Text", "Box", "Line"], s.tool).pack(side="left")
         tk.Frame(C, bg=BORDER, width=1, height=22).pack(side="left", padx=10)
         s.undo_btn = Btn(C, "Undo", s.do_undo, kind="ghost"); s.undo_btn.pack(side="left"); s.undo_btn.set_enabled(False)
-        Btn(C, "Fit", s.fit, kind="ghost").pack(side="left")
+        Btn(C, "Fit", s.fit, kind="ghost").pack(side="left"); Btn(C, "Rotate", s.rotate, kind="ghost").pack(side="left")
         R = tk.Frame(top, bg=BG); R.grid(row=0, column=2, sticky="e", padx=(0,12), pady=9)
         Btn(R, "⚙", s.settings, kind="ghost", padx=9).pack(side="left", padx=(0,6))
         Btn(R, "Preflight", s.check).pack(side="left", padx=(0,8))
@@ -748,14 +774,23 @@ class App:
             if s.pool: s.pool.shutdown(wait=False, cancel_futures=True)
         except Exception: pass
         s.root.destroy()
+    def reset_pool(s):  # stop workers that are still busy with something nobody wants any more
+        p_, s.pool = s.pool, None
+        if p_ is None: return
+        try:
+            procs = list(getattr(p_, "_processes", {}).values()); p_.shutdown(wait=False, cancel_futures=True)
+            for pr in procs: pr.terminate()
+        except Exception: pass
     def open_pgb_group(s, key, infos, dpi=None):
+        if s.pgb and s.pgb["key"] == key and (s.pgbjob or s.plates): return   # already open or opening (e.g. a double-click)
+        if s.pgbjob: s.reset_pool()   # an unfinished job of another design is still decoding
         s.stop(s.sepjob); s.stop(s.tilejob); s.stop(s.pgbjob); s.sepjob = s.tilejob = None
         s.gen += 1; s.tile = None; s.tile_fail = -1
         s.doc = None; s.page = 0; s.undo = []; s.cur = key; s.hl()
         if s.plates: s.keep = s.plates
         dpi = 150; sc = 16   # the overview is always 150 dpi; the real 2400 dpi bits are read on demand
         s.plates = {}; s.mask = None; s.dots.set(False); s.dpi.set(dpi)  # a PGB is already screened: no dot simulation
-        s.pgb = dict(key=key, infos=infos, job=infos[0]["job"], sc=sc, levels=sorted({16, sc}, reverse=True))
+        s.pgb = dict(key=key, infos=infos, job=infos[0]["job"], sc=sc, levels=[16], rot=s.rot_pref, ov={}, org=(0, 0))
         pgb_prune_cache(); i0 = infos[0]; s.odpi.set(i0["res"]); s.lpi.set(MACHINE_LPI)   # the file stores the resolution; the ruling is the machine's
         s.rip_info = " · ".join(x for x in (i0["device"], ("plate " + i0["cassette"]) if i0["cassette"] else "") if x)
         s.lock_halftone(True, "As ripped by Harlequin, shown exactly as in the page buffer: nothing here can be edited.\n" + s.rip_info + "\nMeasuring the screen from the dots…")
@@ -772,23 +807,24 @@ class App:
         try: data = {name: f.result() for name,f in job["f"].items()}
         except Exception as ex:
             s.status.config(text="Decoding failed"); return messagebox.showerror("PGB", f"Could not decode the plates:\n{ex}")
-        s.keep = {}; s.plates = {}
+        s.keep = {}; s.plates = {}; s.pgb["org"] = s.pgb_origin()
         for i in job["infos"]:
             name = i["color"]
             if name in PROCESS: color = PROCESS[name][0]
             elif i.get("cmyk"): color = tuple(int(round(float(v))) for v in neugebauer(*[np.full((1,1), c, np.float32) for c in i["cmyk"]])[0,0])  # spot colour as the RIP's CMYK equivalent
             else: color = i["rgb"] or (90,90,90)
-            lv = {sc_: np.rot90(np.load(pth, mmap_mode="r")) for sc_,pth in data[name].items()}
-            s.plates[name] = dict(color=color, angle=tk.DoubleVar(value=0), on=tk.BooleanVar(value=True), op=tk.IntVar(value=100), data=lv[s.pgb["sc"]], lv=lv)
+            s.pgb["ov"][name] = data[name]; a = np.ascontiguousarray(np.rot90(np.load(data[name][16]), 1 + s.pgb["rot"]))   # in RAM, so drawing never touches the disk
+            s.plates[name] = dict(color=color, angle=tk.DoubleVar(value=0), on=tk.BooleanVar(value=True), op=tk.IntVar(value=100), data=a, lv={16: a})
         s.mask = None; s.plate_panel(); s.fit(); s.sync_ui()
         s.scr = {i["color"]: s.submit(pgb_screen_job, i["path"]) for i in job["infos"] if i["color"] in PROCESS}; s.poll_screen(s.pgb["key"])
         s.status.config(text=f"{s.pgb['job']}  ·  {len(s.plates)} plates  ·  {job['infos'][0]['res']} dpi  ·  zoom in for full detail")
     def lock_halftone(s, on, text):  # a PGB is already screened by the RIP: the halftone settings are shown but cannot be changed
         for w in (s.ht_shape, s.ht_dpi, s.ht_odpi): w.configure(state="disabled" if on else "readonly")
         s.ht_lpi.config(state="disabled" if on else "normal"); s.ht_dots.enabled = not on; s.ht_dots.paint()
-        if on:   # a PGB carries one fixed setting: the machine's resolution and ruling, nothing else to choose
-            for w in (s.cap_shape, s.ht_shape, s.cap_dpi, s.ht_dpi): w.grid_remove()
-            s.cap_odpi.config(text="Resolution (dpi)"); s.cap_lpi.config(text="Ruling (lpi)"); s.cap_odpi.grid(row=0, column=0, sticky="w"); s.ht_odpi.grid(row=1, column=0, sticky="ew", pady=(2,8))
+        if on:   # a PGB carries one fixed setting: this machine's dot shape, ruling and resolution; nothing to choose
+            s.shape.set("Euclidean")
+            for w in (s.cap_dpi, s.ht_dpi): w.grid_remove()
+            s.cap_odpi.config(text="Resolution (dpi)"); s.cap_lpi.config(text="Ruling (lpi)"); s.cap_odpi.grid(row=2, column=0, sticky="w", padx=0); s.ht_odpi.grid(row=3, column=0, sticky="ew", padx=0, pady=(2,8))
         else:
             s.cap_odpi.config(text="Detail DPI"); s.cap_lpi.config(text="Ruling (LPI)")
             s.cap_shape.grid(row=0, column=0, sticky="w"); s.ht_shape.grid(row=1, column=0, sticky="ew", pady=(2,8)); s.cap_dpi.grid(row=2, column=0, sticky="w"); s.ht_dpi.grid(row=3, column=0, sticky="ew", pady=(2,8))
@@ -812,27 +848,45 @@ class App:
             want = cur
         s.dpi.set(want)
         if want != cur: s.open_pgb_group(s.pgb["key"], s.pgb["infos"], want)
+    def pgb_dims(s):  # rotated image size at full resolution
+        i0 = s.pgb["infos"][0]; Wd0, Hd0 = i0["H"], i0["W"]
+        return (Wd0, Hd0) if s.pgb["rot"] % 2 == 0 else (Hd0, Wd0)
+    def pgb_origin(s):  # where pixel (0, 0) of the overview sits, in rotated full-resolution pixels
+        P = s.pgb; i0 = P["infos"][0]; sc = P["sc"]; dy = i0["W"] - (i0["W"]//sc)*sc
+        r = rot_rect(P["rot"], (0, dy, (i0["H"]//sc)*sc, i0["W"]), i0["H"], i0["W"]); return (r[0], r[1])
+    def rotate(s, cw=True):  # turn the view by 90 degrees (a PDF gets its page rotation changed, a PGB is re-oriented)
+        if s.pgb:
+            if not s.plates: return
+            P = s.pgb; P["rot"] = s.rot_pref = (P["rot"] + (3 if cw else 1)) % 4
+            s.stop(s.tilejob); s.tilejob = None; s.tile = None; s.mask = None; s.gen += 1
+            for n,p in s.plates.items(): a = np.ascontiguousarray(np.rot90(np.load(P["ov"][n][16]), 1 + P["rot"])); p["data"] = a; p["lv"] = {16: a}
+            P["org"] = s.pgb_origin(); s.fit()
+        elif s.doc:
+            s.undo = s.undo[-9:] + [s.doc.tobytes()]; pg = s.doc[s.page]; pg.set_rotation((pg.rotation + (90 if cw else 270)) % 360)
+            s.sync_ui(); s.separate(fit=True)
     def start_pgb_tile(s):  # decode only the part you are looking at, at the best resolution the zoom needs
-        P = s.pgb; infos = P["infos"]; sc = P["sc"]; W,H = s.size(); i0 = infos[0]
+        P = s.pgb; infos = P["infos"]; sc = P["sc"]; W, H = s.size(); i0 = infos[0]; r = P["rot"]; ox, oy = P["org"]
         cw, ch, z = s.cv.winfo_width(), s.cv.winfo_height(), s.z
         x0, y0, x1, y1 = s.x, s.y, min(W, s.x+cw/z), min(H, s.y+ch/z)
-        Wd, Hd = i0["H"], i0["W"]; dy = i0["W"] - (i0["W"]//sc)*sc   # rotated image size at full resolution; the overview skips the last few columns
+        Wd0, Hd0 = i0["H"], i0["W"]; Wr, Hr = s.pgb_dims()
         k = 1
         while k*2 <= sc/z and k < 8: k *= 2
-        def aligned(m, k):
+        def base_rect(m, k):  # the wanted area (with a margin of m) as a rectangle of the unrotated image, aligned to k pixels
             mx, my = (x1-x0)*m, (y1-y0)*m
-            X0, Y0 = int(max(0, (x0-mx)*sc))//k*k, int(max(0, (y0-my)*sc + dy))//k*k
-            X1, Y1 = -(-int(min(Wd, (x1+mx)*sc))//k)*k, -(-int(min(Hd, (y1+my)*sc + dy))//k)*k
-            return X0, Y0, min(X1, Wd//k*k), min(Y1, Hd//k*k)
+            Xa, Ya = max(0, ox + (x0-mx)*sc), max(0, oy + (y0-my)*sc); Xb, Yb = min(Wr, ox + (x1+mx)*sc), min(Hr, oy + (y1+my)*sc)
+            pa, pb = unrot_pt(r, Xa, Ya, Wr, Hr)[:2], unrot_pt(r, Xb, Yb, Wr, Hr)[:2]
+            bx0, bx1 = sorted((pa[0], pb[0])); by0, by1 = sorted((pa[1], pb[1]))
+            X0, Y0 = int(max(0, bx0))//k*k, int(max(0, by0))//k*k; X1, Y1 = -(-int(min(Wd0, bx1))//k)*k, -(-int(min(Hd0, by1))//k)*k
+            return X0, Y0, min(X1, Wd0//k*k), min(Y1, Hd0//k*k)
         while True:
-            b = aligned(.3, k)
+            b = base_rect(.3, k)
             if (b[2]-b[0])*(b[3]-b[1])/(k*k) <= 30e6: break
-            b = aligned(0, k)
+            b = base_rect(0, k)
             if (b[2]-b[0])*(b[3]-b[1])/(k*k) <= 30e6: break
             k *= 2
         if b[2]-b[0] < k or b[3]-b[1] < k: return
         s.stop(s.tilejob); path = {i["color"]: i["path"] for i in infos}
-        job = s.tilejob = dict(cancel=False, proc=None, f={n: s.submit(pgb_tile_job, path[n], k, *b) for n in s.plates}, gen=s.gen, b=b, k=k, dy=dy, res=i0["res"])
+        job = s.tilejob = dict(cancel=False, proc=None, f={n: s.submit(pgb_tile_job, path[n], k, *b) for n in s.plates}, gen=s.gen, b=b, k=k, rot=r, org=(ox, oy), dims=(Wd0, Hd0), res=i0["res"])
         s.draw(); s.poll_pgb_tile(job)
     def poll_pgb_tile(s, job):
         if job is not s.tilejob or job["cancel"]: return
@@ -841,12 +895,14 @@ class App:
         if job["gen"] != s.gen: return
         try: data = {n: f.result() for n,f in job["f"].items()}
         except Exception: s.tile_fail = s.gen; return s.draw()
-        X0, Y0 = job["b"][:2]; r = job["res"]
-        s.tile = dict(gen=job["gen"], page=s.page, x0=X0*72/r, y0=(Y0-job["dy"])*72/r, dpi=r/job["k"], k=job["k"], data=data); s.draw()
+        res = job["res"]; ra = rot_rect(job["rot"], job["b"], *job["dims"])   # the tile as it sits in the rotated image
+        if job["rot"]: data = {n: np.ascontiguousarray(np.rot90(a, job["rot"])) for n,a in data.items()}
+        s.tile = dict(gen=job["gen"], page=s.page, x0=(ra[0]-job["org"][0])*72/res, y0=(ra[1]-job["org"][1])*72/res, dpi=res/job["k"], k=job["k"], data=data); s.draw()
     def profile(s, a, b):  # dot % along a line you drew, from the real bits: shows steps, banding and jumps in gradients
         if not s.pgb or not s.plates: return messagebox.showinfo("Profile", "The Profile tool works on PGB jobs: drag a line across a gradient.")
-        sc, i0 = s.pgb["sc"], s.pgb["infos"][0]; res = i0["res"]; Wd, Hd = i0["H"], i0["W"]; dy = i0["W"] - (i0["W"]//sc)*sc
-        p0, p1 = (a[0]*sc, a[1]*sc + dy), (b[0]*sc, b[1]*sc + dy)
+        sc, i0 = s.pgb["sc"], s.pgb["infos"][0]; res = i0["res"]; Wd, Hd = i0["H"], i0["W"]; (ox, oy), Wr, Hr = s.pgb["org"], *s.pgb_dims()
+        to_base = lambda q: unrot_pt(s.pgb["rot"], ox + q[0]*sc, oy + q[1]*sc, Wr, Hr)[:2]
+        p0, p1 = to_base(a), to_base(b)
         if np.hypot(p1[0]-p0[0], p1[1]-p0[1]) < res/25.4: return messagebox.showinfo("Profile", "Draw a longer line (at least 1 mm).")
         r = int(res/25.4*0.5) + 2; lo = (min(p0[0],p1[0])-r, min(p0[1],p1[1])-r); hi = (max(p0[0],p1[0])+r, max(p0[1],p1[1])+r)
         def box(k): return (max(0,int(lo[0]))//k*k, max(0,int(lo[1]))//k*k, min(Wd//k*k, -(-int(hi[0])//k)*k), min(Hd//k*k, -(-int(hi[1])//k)*k))
@@ -1172,7 +1228,11 @@ class App:
         s.cv.delete("all")
         quick, s.quick = s.quick, False
         if s.hq: s.root.after_cancel(s.hq); s.hq = None
-        s.img = ImageTk.PhotoImage(s.render(s.x, s.y, s.cv.winfo_width(), s.cv.winfo_height(), s.z, quick=quick))
+        cw_, ch_ = s.cv.winfo_width(), s.cv.winfo_height()
+        if quick and cw_*ch_ > 250000:   # while zooming draw at half size and stretch: 4x faster, sharp again 0.25 s after you stop
+            sm = s.render(s.x, s.y, cw_//2, ch_//2, s.z/2, quick=True); im_ = sm.resize((sm.width*2, sm.height*2), Image.BILINEAR)
+        else: im_ = s.render(s.x, s.y, cw_, ch_, s.z, quick=quick)
+        s.img = ImageTk.PhotoImage(im_)
         if quick: s.hq = s.root.after(250, s.draw)  # full-quality dots once zooming stops
         s.cv.create_image(0,0,image=s.img,anchor="nw")
         s.rulers(); s.draw_measure()
@@ -1203,6 +1263,11 @@ class App:
         if not s.plates: return
         s.root.update_idletasks(); W,H = s.size()
         s.z = min(s.cv.winfo_width()/W, s.cv.winfo_height()/H); s.x = s.y = 0; s.draw()
+    def zoom_rect(s, a, b):  # drag a box to zoom into it; a plain click zooms in 2x around the point
+        cw, ch = s.cv.winfo_width(), s.cv.winfo_height(); x0, x1 = sorted((a[0], b[0])); y0, y1 = sorted((a[1], b[1])); top = 160 if s.pgb else 32
+        if (x1-x0)*s.z < 6 or (y1-y0)*s.z < 6: z, cx, cy = min(top, s.z*2), a[0], a[1]
+        else: z, cx, cy = min(top, cw/(x1-x0), ch/(y1-y0)), (x0+x1)/2, (y0+y1)/2
+        s.z = z; s.x, s.y = max(0, cx - cw/(2*z)), max(0, cy - ch/(2*z)); s.quick = True; s.draw()
     def zoom(s, e, zin):
         if not s.plates: return
         px,py = s.x+e.x/s.z, s.y+e.y/s.z
@@ -1221,13 +1286,14 @@ class App:
             s.x = min(W-1, max(0, s.x-(e.x-s.last[0])/s.z))
             s.y = min(H-1, max(0, s.y-(e.y-s.last[1])/s.z)); s.last=(e.x,e.y)
             s.cv.move("all", (ox-s.x)*s.z, (oy-s.y)*s.z); s.rulers()  # no re-render while dragging
-        elif s.tool.get() in ("Measure","Profile","Box","Line"):
+        elif s.tool.get() in ("Zoom","Measure","Profile","Box","Line"):
             s.measure = (s.start, s.pos(e)); s.draw_measure()
     def draw_measure(s):
         s.cv.delete("m")
         if not s.measure: return
         (ax,ay),(bx,by) = s.measure
         pts = [(ax-s.x)*s.z, (ay-s.y)*s.z, (bx-s.x)*s.z, (by-s.y)*s.z]
+        if s.tool.get() == "Zoom": return s.cv.create_rectangle(*pts, outline="#60A5FA", dash=(5,3), width=2, tags="m")
         s.cv.create_line(*pts, fill="#60A5FA", width=2, tags="m")
         k = UNITS[s.unit.get()]/s.dpi.get(); u = s.unit.get()
         s.cv.create_text(pts[2]+8, pts[3]+8, anchor="nw", fill="#93C5FD", font=FONTS["mono"], tags="m",
@@ -1267,6 +1333,7 @@ class App:
         if not s.start: return
         tool, a, b = s.tool.get(), s.start, s.pos(e); s.start = None
         if tool=="Pan": return s.draw()
+        if tool=="Zoom": s.measure = None; s.cv.delete("m"); return s.zoom_rect(a, b)
         if tool=="Profile": return s.profile(a, b)
         if tool=="Measure" or not s.doc: return
         page = s.doc[s.page]
