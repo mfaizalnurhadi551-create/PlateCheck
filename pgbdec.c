@@ -82,13 +82,23 @@ EXPORT void pgb_finish(uint8_t *a, int ln, int bl, int swap)
     }
 }
 
-/* Add the dot counts of nrows lines into acc: acc[g] += number of ink pixels in pixels 16g..16g+15 (two bytes). */
+/* Add the dot counts of nrows lines into acc: acc[g] += number of ink pixels in pixels 16g..16g+15 (two bytes).
+ * acc needs at least bl/2 entries. Four 16-pixel groups are counted per 64-bit word (little-endian machines). */
 EXPORT void pgb_rowsum16(const uint8_t *pix, int nrows, int bl, int w, uint32_t *acc)
 {
-    static uint8_t pop[256]; static int init = 0;
-    if (!init) { for (int v = 0; v < 256; v++) { int c = 0; for (int b = 0; b < 8; b++) c += (v >> b) & 1; pop[v] = (uint8_t)c; } init = 1; }
+    (void)w;
+    int words = bl / 8;
     for (int r = 0; r < nrows; r++) {
         const uint8_t *row = pix + (int64_t)r * bl;
-        for (int g = 0; g < w; g++) acc[g] += pop[row[2*g]] + pop[row[2*g + 1]];
+        uint32_t *a = acc;
+        for (int i = 0; i < words; i++, a += 4) {
+            uint64_t v; memcpy(&v, row + (int64_t)i * 8, 8);
+            v = v - ((v >> 1) & 0x5555555555555555ULL);
+            v = (v & 0x3333333333333333ULL) + ((v >> 2) & 0x3333333333333333ULL);
+            v = (v + (v >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+            v = (v + (v >> 8)) & 0x00FF00FF00FF00FFULL;      /* per 16-bit lane: ink pixels in 16 pixels */
+            a[0] += (uint32_t)(v & 0xFFFF); a[1] += (uint32_t)((v >> 16) & 0xFFFF);
+            a[2] += (uint32_t)((v >> 32) & 0xFFFF); a[3] += (uint32_t)(v >> 48);
+        }
     }
 }

@@ -163,6 +163,9 @@ class PGBFile:
         if g > 1 and not self.i["hbf"] and bl % g == 0: a = np.ascontiguousarray(a.reshape(ln, bl // g, g)[:, :, ::-1]).reshape(ln, bl)
         return a
 
+def pgb_ping():
+    time.sleep(0.3); return os.getpid()
+
 def pgb_cache_dir():
     d = os.path.join(os.path.dirname(CFG), ".platecheck_cache"); os.makedirs(d, exist_ok=True); return d
 
@@ -231,9 +234,9 @@ def pgb_preview_job(path, scales):
     f = PGBFile(pgb_info(path)); i = f.i; dims = {s_: (i["H"] // s_, i["W"] // s_) for s_ in todo}
     tmps = {s_: tmp_name(outs[s_]) for s_ in todo}
     mm = {s_: np.lib.format.open_memmap(tmps[s_], mode="w+", dtype=np.uint8, shape=dims[s_]) for s_ in todo}
-    fast = lib is not None and 16 in todo and i["bl"] >= 2*dims[16][1]; other = [s_ for s_ in todo if not (fast and s_ == 16)]
+    fast = lib is not None and 16 in todo and i["bl"] >= 2*dims[16][1] and i["bl"] % 8 == 0; other = [s_ for s_ in todo if not (fast and s_ == 16)]
     carry = {s_: None for s_ in other}; row = {s_: 0 for s_ in other}; wr = PGBXWriter(xp, i) if need_x else None
-    if fast: acc = np.zeros(dims[16][1] + 8, np.uint32); filled = 0; row16 = 0; w16 = dims[16][1]
+    if fast: acc = np.zeros(i["bl"] // 2 + 8, np.uint32); filled = 0; row16 = 0; w16 = dims[16][1]
     for b in range(i["nb"]):
         ln = f.lines(b)
         if ln <= 0: break
@@ -468,7 +471,7 @@ class App:
         s.doc = None; s.plates = {}; s.files = []; s.undo = []; s.page = 0
         s.tac = tk.BooleanVar(); s.limit = tk.DoubleVar(value=300); s.guides = tk.BooleanVar(); s.mask = None
         s.job = None; s.all = []; s.root_dir = ""; s.search = tk.StringVar()
-        s.z, s.x, s.y = 0.2, 0.0, 0.0; s.start = s.measure = None; s.tables = {}; s.tcache = {}; s.quick = False; s.hq = None; s.sepjob = None; s.keep = {}; s.gen = 0; s.tile = None; s.tilejob = None; s.tile_timer = None; s.tile_fail = -1
+        s.z, s.x, s.y = 0.2, 0.0, 0.0; s.start = s.measure = None; s.meas = []; s.sel = None; s.space = False; s.tables = {}; s.tcache = {}; s.quick = False; s.hq = None; s.sepjob = None; s.keep = {}; s.gen = 0; s.tile = None; s.tilejob = None; s.tile_timer = None; s.tile_fail = -1
         s.tmp = tempfile.TemporaryDirectory()
         s.tool = tk.StringVar(value="Pan"); s.unit = tk.StringVar(value=s.cfg.get("unit","mm"))
         s.mode = tk.StringVar(value="CMYK + Spot"); s.shape = tk.StringVar(value=s.cfg.get("shape","Euclidean"))
@@ -611,7 +614,9 @@ class App:
         c.bind("<B1-Motion>", s.drag); c.bind("<ButtonRelease-1>", s.release)
         c.bind("<Motion>", s.readout); c.bind("<MouseWheel>", lambda ev: s.zoom(ev, ev.delta>0))
         c.bind("<Button-4>", lambda ev: s.zoom(ev, True)); c.bind("<Button-5>", lambda ev: s.zoom(ev, False))
-        c.bind("<Leave>", lambda ev: s.hud.config(text=s.HUD0))
+        c.bind("<Leave>", lambda ev: s.hud.config(text=s.HUD0)); c.bind("<Enter>", lambda ev: None if s.typing() else c.focus_set())
+        r.bind("<KeyPress-space>", s.space_down); r.bind("<KeyRelease-space>", s.space_up)
+        r.bind("<Delete>", s.del_measure); r.bind("<BackSpace>", s.del_measure)
         s.HUD0 = "Hover page for ink percentages"
         s.hud = tk.Label(c, text=s.HUD0, font=FONTS["mono"], bg="#18181B", fg="#E4E4E7", padx=10, pady=6)
         s.hud.place(x=16, rely=1.0, y=-16, anchor="sw")
@@ -676,6 +681,7 @@ class App:
         for k,v in s.groups.items(): s.meta[k] = ("grp", len(v), v[0]["nsep"], v[0]["H"]/v[0]["res"]*25.4, v[0]["W"]/v[0]["res"]*25.4)
         s.root_dir = d; s.all = sorted([f for f in found if not f.lower().endswith(".pgb")] + list(s.groups))
         s.folder_lbl.config(text=os.path.basename(d) or d); s.show_files()
+        if s.groups: s.root.after(300, s.warm_pool)
     def show_files(s):
         q = s.search.get().lower()
         s.files = [f for f in s.all if q in os.path.relpath(f, s.root_dir).lower() or q in s.title(f).lower()]
@@ -757,14 +763,14 @@ class App:
                 if key is None: return messagebox.showerror("Cannot open", "This PGB file is not supported (only /Compressed 7, 1-bit).")
                 s.groups[key] = gg[key]; path, g = key, gg[key]
             return s.open_pgb_group(path, g)
-        s.pgb = None; s.stop(s.pgbjob); s.pgbjob = None; s.busy = ""; s.lock_halftone(False, "")
+        s.pgb = None; s.stop(s.pgbjob); s.pgbjob = None; s.busy = ""; s.lock_halftone(False, ""); s.meas = []; s.sel = None
         try:
             s.doc = fitz.open(path); s.page = 0; s.undo = []; s.cur = path; s.hl(); s.sync_ui(); s.separate(fit=True)
         except Exception as ex: messagebox.showerror("Cannot open", str(ex))
     # ---------- PGB jobs ----------
     def submit(s, fn, *a):  # heavy decoding runs in other processes so every plate decodes at once and the window stays free
         if s.pool is None:
-            try: s.pool = cf.ProcessPoolExecutor(max_workers=max(2, min(6, os.cpu_count() or 2)))
+            try: s.pool = cf.ProcessPoolExecutor(max_workers=s.pool_size())
             except Exception: s.pool = cf.ThreadPoolExecutor(4)
         try: return s.pool.submit(fn, *a)
         except Exception:
@@ -774,6 +780,13 @@ class App:
             if s.pool: s.pool.shutdown(wait=False, cancel_futures=True)
         except Exception: pass
         s.root.destroy()
+    def pool_size(s): return max(2, min(6, os.cpu_count() or 2))
+    def warm_pool(s):  # start the worker processes in advance (on Windows this alone takes a few seconds)
+        if s.pool is not None or not s.groups: return
+        try:
+            s.pool = cf.ProcessPoolExecutor(max_workers=s.pool_size())
+            for _ in range(s.pool_size()): s.pool.submit(pgb_ping)
+        except Exception: s.pool = None
     def reset_pool(s):  # stop workers that are still busy with something nobody wants any more
         p_, s.pool = s.pool, None
         if p_ is None: return
@@ -784,7 +797,7 @@ class App:
     def open_pgb_group(s, key, infos, dpi=None):
         if s.pgb and s.pgb["key"] == key and (s.pgbjob or s.plates): return   # already open or opening (e.g. a double-click)
         if s.pgbjob: s.reset_pool()   # an unfinished job of another design is still decoding
-        s.stop(s.sepjob); s.stop(s.tilejob); s.stop(s.pgbjob); s.sepjob = s.tilejob = None
+        s.stop(s.sepjob); s.stop(s.tilejob); s.stop(s.pgbjob); s.sepjob = s.tilejob = None; s.meas = []; s.sel = None
         s.gen += 1; s.tile = None; s.tile_fail = -1
         s.doc = None; s.page = 0; s.undo = []; s.cur = key; s.hl()
         if s.plates: s.keep = s.plates
@@ -860,7 +873,7 @@ class App:
             P = s.pgb; P["rot"] = s.rot_pref = (P["rot"] + (3 if cw else 1)) % 4
             s.stop(s.tilejob); s.tilejob = None; s.tile = None; s.mask = None; s.gen += 1
             for n,p in s.plates.items(): a = np.ascontiguousarray(np.rot90(np.load(P["ov"][n][16]), 1 + P["rot"])); p["data"] = a; p["lv"] = {16: a}
-            P["org"] = s.pgb_origin(); s.fit()
+            P["org"] = s.pgb_origin(); s.meas = []; s.sel = None; s.fit()
         elif s.doc:
             s.undo = s.undo[-9:] + [s.doc.tobytes()]; pg = s.doc[s.page]; pg.set_rotation((pg.rotation + (90 if cw else 270)) % 360)
             s.sync_ui(); s.separate(fit=True)
@@ -1276,28 +1289,58 @@ class App:
 
     # ---------- tools ----------
     def pos(s, e): return (s.x+e.x/s.z, s.y+e.y/s.z)
+    def cur_tool(s): return "Pan" if s.space else s.tool.get()   # holding Space turns any tool into the hand
+    def typing(s):
+        w = s.root.focus_get(); return isinstance(w, (tk.Entry, tk.Text, ttk.Entry, ttk.Combobox))
+    def space_down(s, e=None):
+        if s.typing(): return
+        if not s.space: s.space = True; s.cv.config(cursor="fleur")
+    def space_up(s, e=None):
+        s.space = False; s.cv.config(cursor="")
+    def del_measure(s, e=None):  # Delete / Backspace: remove the selected measurement, else the last one
+        if s.typing(): return
+        if s.sel is not None and s.sel < len(s.meas): s.meas.pop(s.sel)
+        elif s.meas: s.meas.pop()
+        elif s.measure: s.measure = None
+        s.sel = None; s.draw_measure()
+    def hit_measure(s, x, y):  # which stored measurement (if any) is under the mouse (screen pixels)?
+        for i in range(len(s.meas) - 1, -1, -1):
+            (ax, ay), (bx, by) = s.meas[i]; x0, y0, x1, y1 = (ax-s.x)*s.z, (ay-s.y)*s.z, (bx-s.x)*s.z, (by-s.y)*s.z
+            dx, dy = x1-x0, y1-y0; L2 = dx*dx + dy*dy; u = 0 if L2 == 0 else max(0, min(1, ((x-x0)*dx + (y-y0)*dy)/L2))
+            if np.hypot(x - (x0 + u*dx), y - (y0 + u*dy)) <= 7: return i
+        return None
     def press(s, e):
-        if s.plates: s.start = s.pos(e); s.last = (e.x,e.y)
+        if not s.plates: return
+        s.cv.focus_set(); s.start = s.pos(e); s.last = (e.x, e.y)
+        if s.cur_tool() == "Measure":   # clicking an existing measurement selects it (then Delete removes it)
+            hit = s.hit_measure(e.x, e.y); s.sel = hit
+            if hit is not None: s.start = None
+            s.draw_measure()
     def drag(s, e):
         if not s.start: return
-        if s.tool.get()=="Pan":
+        if s.cur_tool()=="Pan":
             W,H = s.size()
             ox, oy = s.x, s.y
             s.x = min(W-1, max(0, s.x-(e.x-s.last[0])/s.z))
             s.y = min(H-1, max(0, s.y-(e.y-s.last[1])/s.z)); s.last=(e.x,e.y)
             s.cv.move("all", (ox-s.x)*s.z, (oy-s.y)*s.z); s.rulers()  # no re-render while dragging
-        elif s.tool.get() in ("Zoom","Measure","Profile","Box","Line"):
+        elif s.cur_tool() in ("Zoom","Measure","Profile","Box","Line"):
             s.measure = (s.start, s.pos(e)); s.draw_measure()
+    def draw_seg(s, a, b, sel=False):
+        (ax, ay), (bx, by) = a, b; pts = [(ax-s.x)*s.z, (ay-s.y)*s.z, (bx-s.x)*s.z, (by-s.y)*s.z]
+        col, txt = ("#FBBF24", "#FDE68A") if sel else ("#60A5FA", "#93C5FD")
+        s.cv.create_line(*pts, fill=col, width=3 if sel else 2, tags="m")
+        for q in (0, 2): s.cv.create_oval(pts[q]-3, pts[q+1]-3, pts[q]+3, pts[q+1]+3, fill=col, outline=col, tags="m")
+        k = UNITS[s.unit.get()]/s.dpi.get(); u = s.unit.get()
+        s.cv.create_text(pts[2]+8, pts[3]+8, anchor="nw", fill=txt, font=FONTS["mono"], tags="m",
+            text=f"{np.hypot(bx-ax,by-ay)*k:.3f} {u}\nW {abs(bx-ax)*k:.3f}  H {abs(by-ay)*k:.3f}")
     def draw_measure(s):
         s.cv.delete("m")
+        for i, (a, b) in enumerate(s.meas): s.draw_seg(a, b, i == s.sel)
         if not s.measure: return
         (ax,ay),(bx,by) = s.measure
-        pts = [(ax-s.x)*s.z, (ay-s.y)*s.z, (bx-s.x)*s.z, (by-s.y)*s.z]
-        if s.tool.get() == "Zoom": return s.cv.create_rectangle(*pts, outline="#60A5FA", dash=(5,3), width=2, tags="m")
-        s.cv.create_line(*pts, fill="#60A5FA", width=2, tags="m")
-        k = UNITS[s.unit.get()]/s.dpi.get(); u = s.unit.get()
-        s.cv.create_text(pts[2]+8, pts[3]+8, anchor="nw", fill="#93C5FD", font=FONTS["mono"], tags="m",
-            text=f"{np.hypot(bx-ax,by-ay)*k:.3f} {u}\nW {abs(bx-ax)*k:.3f}  H {abs(by-ay)*k:.3f}")
+        if s.tool.get() == "Zoom": return s.cv.create_rectangle((ax-s.x)*s.z, (ay-s.y)*s.z, (bx-s.x)*s.z, (by-s.y)*s.z, outline="#60A5FA", dash=(5,3), width=2, tags="m")
+        s.draw_seg((ax, ay), (bx, by))
     def popover(s, title, text=None, size=12, color=(0,0,0,100)):  # small dialog: text, size and CMYK % ink with presets
         win = s.modal(title); out = []
         body = tk.Frame(win, bg=BG, padx=18, pady=16); body.pack()
@@ -1331,11 +1374,15 @@ class App:
         return out[0] if out else None
     def release(s, e):
         if not s.start: return
-        tool, a, b = s.tool.get(), s.start, s.pos(e); s.start = None
+        tool, a, b = s.cur_tool(), s.start, s.pos(e); s.start = None
         if tool=="Pan": return s.draw()
         if tool=="Zoom": s.measure = None; s.cv.delete("m"); return s.zoom_rect(a, b)
         if tool=="Profile": return s.profile(a, b)
-        if tool=="Measure" or not s.doc: return
+        if tool=="Measure":   # keep the measurement on screen until you delete it
+            s.measure = None
+            if np.hypot(b[0]-a[0], b[1]-a[1])*s.z >= 4: s.meas.append((a, b)); s.sel = len(s.meas) - 1
+            return s.draw_measure()
+        if not s.doc: return
         page = s.doc[s.page]
         def pt(p): return fitz.Point(p[0]*72/s.dpi.get(), p[1]*72/s.dpi.get())*page.derotation_matrix
         span = None
