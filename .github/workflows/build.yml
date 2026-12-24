@@ -25,9 +25,18 @@ jobs:
           .\gs\bin\gswin64c.exe -dSAFER -dBATCH -dNOPAUSE -q -sDEVICE=tiffsep -r72 -o t.tif -c "0 1 1 0 setcmykcolor 0 0 100 100 rectfill showpage"
           if ($LASTEXITCODE -ne 0) { throw "Ghostscript test render failed" }
           Get-ChildItem t*.tif
-      - run: pyinstaller --noconfirm --onefile --windowed --name PlateCheck --add-data "gs;gs" platecheck.py
+      - name: Build fast PGB decoder
+        shell: pwsh
+        continue-on-error: true
+        run: gcc -O2 -shared -static-libgcc -o pgbdec.dll pgbdec.c
+      - name: Package
+        shell: pwsh
+        run: |
+          $extra = @()
+          if (Test-Path pgbdec.dll) { $extra = @("--add-binary", "pgbdec.dll;.") } else { Write-Host "pgbdec.dll missing: the app will use the slower Python decoder" }
+          pyinstaller --noconfirm --windowed --name PlateCheck --add-data "gs;gs" @extra platecheck.py
       - uses: actions/upload-artifact@v4
-        with: { name: PlateCheck-Windows, path: dist/PlateCheck.exe }
+        with: { name: PlateCheck-Windows, path: dist/PlateCheck }
 
   mac:
     strategy:
@@ -52,7 +61,14 @@ jobs:
           cd ghostscript-${{ matrix.gs }}
           ./configure --without-x --disable-cups --disable-gtk --disable-fontconfig --without-libidn --without-libpaper --without-tesseract
           make -j4
-      - run: pyinstaller --noconfirm --windowed --name PlateCheck --add-binary "ghostscript-${{ matrix.gs }}/bin/gs:gs" platecheck.py
+      - name: Build fast PGB decoder
+        continue-on-error: true
+        run: cc -O2 -shared -fPIC -mmacosx-version-min=${{ matrix.target }} -o libpgbdec.dylib pgbdec.c
+      - name: Package
+        run: |
+          EXTRA=""
+          if [ -f libpgbdec.dylib ]; then EXTRA="--add-binary libpgbdec.dylib:."; else echo "libpgbdec.dylib missing: the app will use the slower Python decoder"; fi
+          pyinstaller --noconfirm --windowed --name PlateCheck --add-binary "ghostscript-${{ matrix.gs }}/bin/gs:gs" $EXTRA platecheck.py
       - run: |
           mkdir dmg
           cp -R dist/PlateCheck.app dmg/
